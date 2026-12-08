@@ -61,6 +61,7 @@ def replay(wd, engine, samples, ops, noise_frac, data, short):
     if not os.path.exists(os.path.join(wd, "workload.json")):
         raise SystemExit(f"{wd}: no workload.json, so the preload length is unknown")
     if not os.path.exists(full):  # else an earlier attempt stopped part way
+        common.restore_workload(wd)
         os.replace(workload, full)
     with open(full) as f:
         lines = f.readlines()

@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BINARY = os.environ.get("RR_BIN", os.path.join(HERE, "../../build-release/bin/working_version"))
@@ -44,6 +45,29 @@ def run_binary(workdir, flags, engine=ENGINE, timeout=4 * 3600):
         subprocess.run([os.path.abspath(BINARY), *engine, *flags], cwd=workdir,
                        stdout=out, stderr=subprocess.STDOUT, check=True,
                        timeout=timeout)
+
+
+def restore_workload(wd):
+    """run_eval.py deletes workload.txt after a run; regenerate it from
+    workload.json (the generator is deterministic)."""
+    path = os.path.join(wd, "workload.txt")
+    if os.path.exists(path):
+        return
+    with open(os.path.join(wd, "workload.json")) as f:
+        meta = json.load(f)
+    del meta["phase_end_ops"]
+    argv = []
+    for k, v in meta.items():
+        flag = "--" + k.replace("_", "-")
+        if v is True:
+            argv.append(flag)
+        elif v is not False:
+            argv += [flag, str(v)]
+    # in a scratch directory, so wd's workload.json is left as it was
+    with tempfile.TemporaryDirectory(dir=wd) as tmp:
+        subprocess.run([sys.executable, os.path.join(HERE, "gen_workload.py"), *argv],
+                       cwd=tmp, check=True)
+        os.replace(os.path.join(tmp, "workload.txt"), path)
 
 
 def read_csv(path):
