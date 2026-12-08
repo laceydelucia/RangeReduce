@@ -25,6 +25,15 @@
 
 namespace ROCKSDB_NAMESPACE {
 
+// Bytes read from SST files so far, by all threads.
+static uint64_t SstBytesRead(DBImpl* db_impl) {
+  Statistics* stats = db_impl->immutable_db_options().statistics.get();
+  return stats == nullptr
+             ? 0
+             : stats->getTickerCount(LAST_LEVEL_READ_BYTES) +
+                   stats->getTickerCount(NON_LAST_LEVEL_READ_BYTES);
+}
+
 Status ArenaWrappedDBIter::GetProperty(std::string prop_name,
                                        std::string* prop) {
   if (prop_name == "rocksdb.iterator.super-version-number") {
@@ -432,6 +441,9 @@ Status ArenaWrappedDBIter::Reset(uint64_t& total_keys_read, bool& did_run_RR) {
     last_rq_diagnostics_.input_entries = db_impl_->range_reduce_input_entries_;
     last_rq_diagnostics_.output_entries =
         db_impl_->range_reduce_output_entries_;
+    // Before ResumeBackgroundWork(), so no compaction reads are included.
+    last_rq_diagnostics_.sst_bytes_read =
+        SstBytesRead(db_impl_) - rr_sst_read_start_;
   }
 
   db_impl_->range_reduce_seen_error_.store(false, std::memory_order_relaxed);
@@ -543,6 +555,8 @@ Status ArenaWrappedDBIter::Refresh(const std::string& start_key,
                                    uint64_t& entries_count, bool rqdc_enabled,
                                    long long min_entries_shld_be_read_per_lvl) {
   if (!rqdc_enabled) {
+    // Otherwise the previous query's diagnostics would be reported again.
+    last_rq_diagnostics_ = RangeQueryDiagnostics{};
     return Refresh();
   }
 
@@ -553,6 +567,7 @@ Status ArenaWrappedDBIter::Refresh(const std::string& start_key,
   db_impl_->read_options_ = read_options_;
 
   auto pause_status = db_impl_->PauseBackgroundWork();
+  rr_sst_read_start_ = SstBytesRead(db_impl_);
   if (!pause_status.ok() ||
       !CanPerformRangeQueryCompaction(entries_count,
                                       min_entries_shld_be_read_per_lvl)) {

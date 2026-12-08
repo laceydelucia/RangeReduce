@@ -39,8 +39,11 @@ def window(q, start, n_ops):
 
 W = 1.0  # weight of a written byte
 PAIRS = ("full", "reads")
-BREAKEVEN_COLUMNS = ("workdir,op,ops,predicted_full,predicted_reads,predicted_full_no_crun,"
-                     "predicted_reads_no_crun,k_full,censored_full,k_reads,censored_reads,k_seen,cut_short")
+BREAKEVEN_COLUMNS = ("workdir,op,ops,predicted_full_no_crun,predicted_reads_no_crun,"
+                     "predicted_full,predicted_reads,k_full,count_full,censored_full,"
+                     "k_reads,count_reads,censored_reads,k_seen,count_seen,"
+                     "saving_per_query,saved_no_crun,removed_runs,cut_short")
+EARLY_REPEATS = 10  # overlapping queries used to compare savings with Saved
 
 
 def predicted_breakeven(row, cand):
@@ -53,28 +56,76 @@ def predicted_breakeven(row, cand):
     return out  # full, reads, full_no_crun, reads_no_crun
 
 
-def measured_breakeven(none, merge, n_ops):
-    """(k_full, k_reads, k_seen) from paired replays whose first query is the
-    forced one. k counts later queries, each weighted by the fraction of the
-    merged range it covers. A k of None did not break even within n_ops."""
+def paired(none, merge, n_ops):
+    """(no-merge row, merge row, coverage) per query within n_ops of the forced
+    one. Coverage is the fraction of the merged range a later query covers."""
     if [r["Op Index"] for r in none] != [r["Op Index"] for r in merge]:
         raise SystemExit("paired replays ran different queries")
     lo, hi = int(merge[0]["Start Key"]), int(merge[0]["End Key"])
-    first, cost = int(merge[0]["Op Index"]), W * int(merge[0]["Bytes Written"])
-    k, query, found = 0.0, 0, {}
+    first = int(merge[0]["Op Index"])
     for i, (a, b) in enumerate(zip(none, merge)):
         if int(b["Op Index"]) >= first + n_ops:
-            break
-        if i:
-            overlap = min(hi, int(b["End Key"])) - max(lo, int(b["Start Key"]))
-            k += max(0, overlap) / (hi - lo)
-        query += int(a["Block Bytes Read"]) - int(b["Block Bytes Read"])
+            return
+        overlap = min(hi, int(b["End Key"])) - max(lo, int(b["Start Key"]))
+        yield a, b, max(0, overlap) / (hi - lo) if i else 0.0
+
+
+def measured_breakeven(none, merge, n_ops):
+    """{"full", "reads", "seen"} -> (k, count). k counts later queries weighted
+    by coverage; count is the raw number of overlapping ones. "full" and "reads"
+    are None if the merge did not break even within n_ops."""
+    cost = W * int(merge[0]["Bytes Written"])
+    k, count, query, found = 0.0, 0, 0, {}
+    for a, b, cover in paired(none, merge, n_ops):
+        k += cover
+        count += cover > 0
+        # SST Bytes Read includes the partial-flush threads of the merging query
+        query += int(a["SST Bytes Read"]) - int(b["SST Bytes Read"])
         background = (int(a["Compaction Read Total"]) - int(b["Compaction Read Total"])
                       + W * (int(a["Compaction Write Total"]) - int(b["Compaction Write Total"])))
         for pair, saved in (("full", query + background), ("reads", query)):
             if pair not in found and saved >= cost:
-                found[pair] = k
-    return found.get("full"), found.get("reads"), k
+                found[pair] = (k, count)
+    return dict(full=found.get("full"), reads=found.get("reads"), seen=(k, count))
+
+
+def early_savings(none, merge, n_ops):
+    """(bytes saved per full-coverage query, sorted runs removed) over the first
+    EARLY_REPEATS overlapping queries, before churn erodes much; None if none."""
+    saved = cover_sum = runs = 0.0
+    used = 0
+    for a, b, cover in paired(none, merge, n_ops):
+        if cover and used < EARLY_REPEATS:
+            used += 1
+            cover_sum += cover
+            saved += int(a["SST Bytes Read"]) - int(b["SST Bytes Read"])
+            runs += cover * (int(a["Sorted Runs"]) - int(b["Sorted Runs"]))
+    return (saved / cover_sum, runs / cover_sum) if used else None
+
+
+def c_run_verdict(points):
+    """points: (measured saving, Saved without c_run, removed runs)."""
+    def ratio(v):
+        return sum(x[0] for x in v) / sum(x[1] for x in v)
+
+    if not points or sum(x[1] for x in points) <= 0:
+        return "c_run: no data"
+    rng = random.Random(0)
+    boot = sorted(ratio([rng.choice(points) for _ in points]) for _ in range(2000)
+                  ) if all(x[1] > 0 for x in points) else [ratio(points)]
+    lo, hi = boot[int(0.025 * (len(boot) - 1))], boot[int(0.975 * (len(boot) - 1))]
+    head = (f"c_run: measured / Saved without c_run = {ratio(points):.2f} "
+            f"(95% {lo:.2f}-{hi:.2f}, {len(points)} merges): ")
+    if lo <= 1 <= hi:
+        return head + "they match. Set c_run = 0 for the byte objective and drop that ablation."
+    if hi < 1:
+        return head + "measured is SMALLER, which the decision rule does not cover."
+    runs = sum(x[2] for x in points)
+    if runs <= 0:
+        return head + "measured is larger, but no sorted runs were removed to fit against."
+    excess = sum(x[0] - x[1] for x in points)
+    return head + (f"measured is larger. Fit c_run = {excess / runs:.0f} bytes per removed run "
+                   "and make the with-c_run columns primary.")
 
 
 def median_censored(values):
@@ -106,7 +157,7 @@ def spearman(a, b):
     return num / den if den else float("nan")
 
 
-def replay(wd, engine, samples, ops, noise_frac, data, short, even, even_file):
+def replay(wd, engine, samples, ops, noise_frac, data, short, even, even_file, full_windows):
     base = common.POLICIES["cb_full"] + ["--rr_settle", "1"]
     workload = os.path.join(wd, "workload.txt")
     full = os.path.join(wd, "workload.full.txt")
@@ -129,8 +180,10 @@ def replay(wd, engine, samples, ops, noise_frac, data, short, even, even_file):
     pick = os.path.join(wd, "pick.csv")
     q = common.read_csv(pick) if os.path.exists(pick) else run([], len(lines))
     found = [int(r["Op Index"]) for r in q if r["Compacted"] == "1"]
+    if full_windows:
+        found = [op for op in found if op + max(ops) <= len(lines)]
     if not found:
-        raise SystemExit(f"{wd}: cost_benefit made no compaction, nothing to replay")
+        raise SystemExit(f"{wd}: cost_benefit made no usable compaction, nothing to replay")
     # Oversample: a position may not compact again in the base run.
     rng = random.Random(0)
     chosen = rng.sample(found, min(samples * 3 // 2, len(found)))
@@ -161,13 +214,22 @@ def replay(wd, engine, samples, ops, noise_frac, data, short, even, even_file):
             data[n].append((net, w["none"] - w["cb"], w["none"] - w["paper"], noise))
             print(wd, op, n, f"{net:.0f}", *data[n][-1][1:3], "" if noise is None else noise,
                   sep=",", flush=True)
-            k_full, k_reads, seen = measured_breakeven(runs["none"], runs["cb"], n)
-            even[n].append(dict(full=(predicted[0], k_full), reads=(predicted[1], k_reads)))
-            cells = [f"{x:.3f}" for x in predicted]
-            for k_pair in (k_full, k_reads):
-                cells += ["" if k_pair is None else f"{k_pair:.3f}", str(int(k_pair is None))]
-            print(wd, op, n, *cells, f"{seen:.3f}", int(op + n > len(lines)),
-                  sep=",", file=even_file, flush=True)
+            m = measured_breakeven(runs["none"], runs["cb"], n)
+            early = early_savings(runs["none"], runs["cb"], n)
+            saved_obs = float(cand["Obsolete Entries"]) * float(r["Entry Bytes"])
+            # The N comparison uses only points with the longest window in full.
+            if op + max(ops) <= len(lines):
+                even[n].append(dict(
+                    full=(predicted[2], predicted[0], m["full"]),
+                    reads=(predicted[3], predicted[1], m["reads"]),
+                    saving=(early[0], saved_obs, early[1]) if early else None))
+            cells = [f"{x:.3f}" for x in (predicted[2], predicted[3], predicted[0], predicted[1])]
+            for pair in PAIRS:
+                cells += (["", "", "1"] if m[pair] is None
+                          else [f"{m[pair][0]:.3f}", str(m[pair][1]), "0"])
+            cells += [f"{m['seen'][0]:.3f}", str(m["seen"][1])]
+            cells += [f"{early[0]:.0f}", f"{saved_obs:.0f}", f"{early[1]:.2f}"] if early else ["", f"{saved_obs:.0f}", ""]
+            print(wd, op, n, *cells, int(op + n > len(lines)), sep=",", file=even_file, flush=True)
     shutil.rmtree(saved, ignore_errors=True)
     os.replace(full, workload)
 
@@ -180,6 +242,8 @@ def main():
     p.add_argument("--noise-frac", type=float, default=0.3)
     p.add_argument("--engine", help="engine flags, if not the paper setup")
     p.add_argument("--breakeven", default="breakeven.csv", help="E7 break-even rows go here")
+    p.add_argument("--full-windows", action="store_true",
+                   help="sample only decisions with max(--ops) operations ahead (E7)")
     a = p.parse_args()
     engine = a.engine.split() if a.engine else common.ENGINE
 
@@ -192,13 +256,21 @@ def main():
         print(BREAKEVEN_COLUMNS, file=even_file)
         for k, wd in enumerate(a.workdirs):
             replay(os.path.abspath(wd), engine, share + (k < extra), a.ops, a.noise_frac, data, short,
-                   even, even_file)
+                   even, even_file, a.full_windows)
     for n, v in even.items():
+        excluded = len(data[n]) - len(v)
+        if excluded:
+            print(f"# N={n}: {excluded} points without {max(a.ops)} operations ahead left out of break-even")
         for pair in PAIRS if v else ():
-            predicted = [x[pair][0] for x in v]
-            measured = [x[pair][1] for x in v]
-            print(f"N={n} break-even, {pair}: {measured.count(None)}/{len(v)} censored; "
-                  f"median k* predicted {median_censored(predicted)}, measured {median_censored(measured)}")
+            main_k, with_crun, measured = zip(*(x[pair] for x in v))
+            for label, i in (("k", 0), ("overlapping queries", 1)):
+                values = [None if m is None else m[i] for m in measured]
+                predicted = (f"predicted {median_censored(main_k)} (with c_run {median_censored(with_crun)}), "
+                             if label == "k" else "")
+                print(f"N={n} break-even, {pair}, {label}: {values.count(None)}/{len(v)} censored; "
+                      f"median {predicted}measured {median_censored(values)}")
+    if even[max(a.ops)]:
+        print(c_run_verdict([x["saving"] for x in even[max(a.ops)] if x["saving"]]))
     for n, v in data.items():
         if not v:
             continue

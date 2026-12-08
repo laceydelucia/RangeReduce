@@ -766,17 +766,39 @@ no-merge minus merge, so positive is a saving. w = 1.
   censoring can differ. `cut_short` marks windows the workload ended inside.
 - In the printed medians, censored merges rank above all observed ones.
 
-Choices made in implementing this (not part of the user's definition):
+Further decisions by the user:
 
-- k counts the queries after the merging one, each weighted by the fraction of
-  the merged range it covers, to match Saved (per full-coverage query).
-- The merging query's own Δquery bytes are in the cumulative sum, at k = 0.
-- `Saved` includes `c_run * (j - i)`, which is not device bytes, so the
-  `*_no_crun` columns repeat both predictions with Saved = Obs * E.
+- Coverage-weighted k is primary: queries after the merging one, each weighted
+  by the fraction of the merged range it covers. The raw number of overlapping
+  queries is reported beside it (`count_*`).
+- The merging query's extra reads count against the merge, at k = 0. **The
+  model's `Write` omits them**, so predicted k* is optimistic by that much.
+- The `*_no_crun` predictions (Saved = Obs * E) are the main result for now.
+- Compare measured per-query savings with Saved excluding c_run. If they match,
+  set c_run = 0 for the byte objective and drop that ablation. If measured is
+  larger, fit c_run in bytes from the excess per removed sorted run and make
+  the with-c_run columns primary.
+- Points whose window the workload cuts short are left out of the 1K vs 10K
+  comparison, and read-heavy E7 runs are lengthened (`gen_e7.py`,
+  `replay_e6.py --full-windows`).
 
-Limits of the measurement: query bytes leave out reads by background partial
-flush threads, which understates the merge's cost; background work is sampled at
-each query, so compaction after the last query in a window is missed.
+Choices made in implementing these (not the user's):
+
+- Measured saving per full-coverage query uses the first 10 overlapping queries,
+  before churn erodes the merge.
+- "Match" means the bootstrap 95% interval of measured / (Obs * E) contains 1.
+- A comparison point must have the longest window (10K) in full, so that both N
+  use the same merges.
+
+Reads by partial-flush threads are counted: the `SST Bytes Read` column takes the
+`LAST_LEVEL_READ_BYTES` + `NON_LAST_LEVEL_READ_BYTES` tickers inside the
+iterator, from the pause of background work to just before it resumes. Only the
+break-even uses it. `query_read` in `RR_TOTALS`, and so the primary objective and
+E6, still leaves those reads out; `query_sst_read` has them. **Not yet compiled
+or checked on a run.**
+
+Remaining limit: background work is sampled at each query, so compaction after
+the last query in a window is missed.
 
 ### Build traps
 

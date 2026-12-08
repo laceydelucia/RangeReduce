@@ -143,6 +143,8 @@ class ArenaWrappedDBIter : public Iterator {
   TruncatedRangeDelIterator** memtable_range_tombstone_iter_ = nullptr;
   // Set by CanPerformRangeQueryCompaction(); see GetRangeReduceDiagnostics().
   RangeQueryDiagnostics last_rq_diagnostics_;
+  // SST read tickers when the current merging query started.
+  uint64_t rr_sst_read_start_ = 0;
 };
 
 // Generate the arena wrapped iterator class.
