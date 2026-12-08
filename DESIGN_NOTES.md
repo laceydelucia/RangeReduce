@@ -704,11 +704,11 @@ Decisions, implemented:
   proportional to query bytes only if it truly scales.
 - F_hat is decay-normalized and multiplied by one fitted horizon factor.
 
-### Fitting set (pilot workloads; excluded from held-out results)
+### Fitting set and held-out set
 
-ow100_uniform_uniform, ow100_hotset_hot, ow1_hotset_uniform,
-ow0.1_uniform_uniform, ow0.1_hotset_uniform, phase_shift; for c_run also
-ow100_hotset_hot and ow0.1_hotset_uniform at selectivity 0.01.
+The only copy is `scripts/eval/sets.json` (read by `run_eval.py`, which checks
+that the two are disjoint). `pilot` and `pilot_c_run_extra` are excluded from
+held-out results.
 
 ### Frozen constants (use unchanged for E2-E7)
 
@@ -742,7 +742,8 @@ point, so the factor is untested there. Likely cause of the low predictions
 (inferred, not tested): the decay normalization counts the query-free load, so
 the rate is underestimated for the first few half-lives after it.
 
-### Latency set
+### 4x fallback (decided by the user in advance)
 
-No such set was defined before. Read-heavy uniform representative among
-held-out workloads: ow0.01_uniform_uniform (ow0.1_uniform_uniform is a pilot).
+If the evaluation runs at 4x smaller instead of 8x, ow100 workloads use 5,000
+queries (so they still overwrite at least 1x the load); all others keep 2,500.
+Policies are only compared within a workload.

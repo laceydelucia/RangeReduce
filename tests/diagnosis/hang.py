@@ -1,7 +1,7 @@
 # Repeats stress runs with a per-run timeout and sanity check.
 import subprocess, os, sys
 S = os.environ["RR_DIAG_DIR"]
-BIN = os.path.expanduser("~/RangeReduce/bin/working_version")
+BIN = os.environ.get("RR_BIN", os.path.expanduser("~/RangeReduce/bin/working_version"))
 CFG = ["--rq 0", "--rq 1 --lb 0", "--rq 1 --lb 0.25", "--rq 1 --rr_policy adaptive_rho",
        "--rq 1 --rr_policy cost_benefit --rr_a 1.96 --rr_c_run 0",
        "--rq 1 --rr_policy cost_benefit --rr_a 1.96", "--rq 1 --rr_policy cost_benefit"]

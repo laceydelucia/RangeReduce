@@ -47,13 +47,12 @@ def grid(args):
 E3_POLICIES = ["rocksdb", "rho_1_4T", "rho_1_2T", "rho_1_T", "rho_2_T"]  # rocksdb is "off"
 E4_RUN = ["merge_bottom", "adaptive_rho", "cb_reads", "cb_full"]
 E4_PULL = ["rocksdb", "rho_1_T", "oracle"]  # from E3; oracle = its best, per workload
-# Calibration and pilot workloads (E0, E1). Nothing is tuned on LATENCY_SUBSET.
-PILOT = ["ow100_uniform_uniform", "ow100_hotset_hot", "ow1_uniform_uniform",
-         "ow1_hotset_uniform", "ow0.01_hotset_uniform", "phase_shift"]
-# Held out: two read-heavy, two write-heavy (uniform and hot-set each), one mixed,
-# one phase shift.
-LATENCY_SUBSET = ["ow0.01_uniform_uniform", "ow0.01_hotset_hot", "ow100_uniform_hot",
-                  "ow100_hotset_uniform", "ow1_uniform_hot", "phase_shift_uniform"]
+# Calibration/pilot and held-out sets: sets.json is the only copy.
+with open(os.path.join(common.HERE, "sets.json")) as _f:
+    SETS = json.load(_f)
+PILOT, LATENCY_SUBSET = SETS["pilot"], SETS["latency_held_out"]
+assert not set(PILOT + SETS["pilot_c_run_extra"]) & set(LATENCY_SUBSET)
+assert any(w.startswith("ow100_") for w in PILOT) and "phase_shift" in PILOT
 
 
 def plan(args):
