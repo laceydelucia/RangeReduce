@@ -3,6 +3,30 @@
 Handoff file for later sessions/agents. Last updated 2026-12-08, work in
 progress. Detail on earlier sessions is in `DESIGN_NOTES.md`.
 
+## Seventh session (2026-12-08): data-loss bug found and fixed
+
+- Release build in build-release/ works (needs `cmake -DUSE_RTTI=1`).
+  `make working_version/fast` skips dependency checks and can leave stale
+  objects (delete CMakeFiles/working_version.dir/src/*.o after header changes).
+- Unit tests pass. C8 on release: 20/21; seed 1 cost_benefit (default
+  constants) lost 47 keys, 2 stale. 30 rho=1/T repeats clean.
+- Cause: `DBIter::Next` (block after the advance, db/db_iter.cc) requests a
+  last-level output whenever the new key is >= range_end_key, but writes only if
+  it equals it. If the current builder is over max file size, this creates an
+  empty one. `TakecareOfLeftoverPart` installs it, the add-files `LogAndApply`
+  fails ("Unable to encode VersionEdit", bounds "(bad)") after the delete-files
+  one already succeeded, and release drops `assert(ss.ok())`.
+- Fixed: output requested only when key == end; empty builders abandoned;
+  deletes and adds in one VersionEdit (failure installs nothing and ticks
+  RANGEREDUCE_GUARD_ABORTS).
+- Verified: forced empty files and injected install failures lose nothing; C8
+  21/21 on release; 30 rho=1/T repeats; 100 repeats of the failing config.
+- Primary objective now uses query_sst_read (user decision): query_read misses
+  partial-flush thread reads and so favours RangeReduce.
+- Pilot/held-out sets: scripts/eval/sets.json. Committed on branch
+  rr-cost-benefit (not master). Another agent works in
+  .claude/worktrees/rr-side-tasks.
+
 ## Latest (sixth session, paused 2026-12-08 ~17:00 at the user's request)
 
 Read this section first; much below it describes older code and sizes.

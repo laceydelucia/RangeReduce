@@ -928,10 +928,15 @@ void DBImpl::TakecareOfLeftoverPart(ColumnFamilyData* cfd_) {
         auto rr_output = range_reduce_queue.front();
         range_reduce_queue.pop();
         auto tmp_memtable = rr_output->builder_;
-        cfd = rr_output->cfd_;
         auto new_file_meta = rr_output->new_file_meta_;
         auto fswriteable_file = rr_output->writable_file_writer_;
-        auto file_meta = rr_output->old_file_meta_;
+        if (tmp_memtable->NumEntries() == 0) {
+          // An empty file has no key bounds and cannot be recorded in the
+          // manifest. It is left on disk for the obsolete-file scan.
+          tmp_memtable->Abandon();
+          continue;
+        }
+        cfd = rr_output->cfd_;
         tmp_memtable->Finish();
         output_entries += tmp_memtable->NumEntries();
         new_file_meta->fd.file_size = tmp_memtable->FileSize();
@@ -961,8 +966,9 @@ void DBImpl::TakecareOfLeftoverPart(ColumnFamilyData* cfd_) {
                 ". Error: %s FileSize: %" PRIu64 "\n",
                 new_file_meta->fd.GetNumber(), add_s.ToString().c_str(),
                 new_file_meta->fd.GetFileSize());
+            // Keep going so every builder gets finished; nothing is
+            // installed.
             range_reduce_seen_error_.store(true, std::memory_order_relaxed);
-            break;
           }
         }
 
@@ -973,11 +979,26 @@ void DBImpl::TakecareOfLeftoverPart(ColumnFamilyData* cfd_) {
       }
     }
 
+    // Gives up on this query's compaction without touching the tree. Every
+    // builder is already finished or abandoned at this point.
+    auto discard = [&]() {
+      for (const auto& pair : range_reduce_marked_files_) {
+        for (FileMetaData* mf : pair.second) {
+          mf->being_compacted = false;
+        }
+      }
+      range_reduce_marked_files_.clear();
+      range_reduce_outputs_.clear();
+      only_deletes_->Clear();
+      range_reduce_input_entries_ = 0;
+      range_reduce_output_entries_ = 0;
+      job_context.Clean();
+    };
+
     if (range_reduce_seen_error_.load(std::memory_order_relaxed) ||
         cfd == nullptr) {
-      // cfd is null if the query produced no output; use the caller's.
-      cfd_->Ref();
-      TryCleaningUpRangeReduce(cfd_, &job_context);
+      // cfd is null if the query produced no output.
+      discard();
       return;
     }
 
@@ -990,31 +1011,26 @@ void DBImpl::TakecareOfLeftoverPart(ColumnFamilyData* cfd_) {
     range_reduce_input_entries_ = input_entries;
     range_reduce_output_entries_ = output_entries;
 
-    ss = versions_->LogAndApply(cfd_, *cfd_->GetLatestMutableCFOptions(),
-                                read_options_, only_deletes_, &mutex_,
-                                directories_.GetDbDir());
-    if (!ss.ok()) {
-      ROCKS_LOG_ERROR(immutable_db_options_.info_log,
-                      "Failed to delete files for RangeReduce: %s",
-                      ss.ToString().c_str());
+    // Deletes and adds go in one edit, so that a failure leaves the old files
+    // in place.
+    add_files_->SetColumnFamily(cfd_->GetID());
+    for (const auto& deleted : only_deletes_->GetDeletedFiles()) {
+      add_files_->DeleteFile(deleted.first, deleted.second);
     }
-    ROCKS_LOG_INFO(
-        immutable_db_options_.info_log,
-        "Applied log and cleaned up older files for ColumnFamily: %s",
-        cfd_->GetName().c_str());
-
-    ss = versions_->LogAndApply(cfd, *cfd->GetLatestMutableCFOptions(),
+    ss = versions_->LogAndApply(cfd_, *cfd_->GetLatestMutableCFOptions(),
                                 read_options_, add_files_.get(), &mutex_,
                                 directories_.GetDbDir());
     if (!ss.ok()) {
       ROCKS_LOG_ERROR(immutable_db_options_.info_log,
-                      "Failed to apply log for new files in RangeReduce: %s",
+                      "Failed to install RangeReduce output: %s",
                       ss.ToString().c_str());
+      RecordTick(stats_, RANGEREDUCE_GUARD_ABORTS, 1);
+      discard();
+      return;
     }
     ROCKS_LOG_INFO(immutable_db_options_.info_log,
                    "Successfully applied log for newly generated files [%s]",
                    new_files.str().c_str());
-    assert(ss.ok());
 
     RecordTick(stats_, RANGEREDUCE_FILE_WRITE_BYTES, bytes_written);
     RecordTick(stats_, RANGEREDUCE_FILE_FLUSH_COUNT, files_flushed);
