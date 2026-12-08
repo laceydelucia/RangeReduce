@@ -9,9 +9,14 @@ twice; the spread of those pairs is the noise floor applied to every point.
 
 Each WORKDIR needs workload.txt and the generator's workload.json (for the
 preload length). Engine flags default to the 8x setup; pass --engine otherwise.
-All bytes are counted from each replay's restore, which is after the preload. If it has pick.csv (range_queries.csv of the E4
-cb_full run of that workload), checkpoint positions are taken from it; otherwise
-one extra run finds them. --samples is split across the workdirs.
+All bytes are counted from each replay's restore, which is after the preload. If
+it has pick.csv (range_queries.csv of the E4 cb_full run of that workload),
+checkpoint positions are taken from it; otherwise one extra run finds them.
+--samples is split across the workdirs.
+
+The "none" and "cb" replays of each point also give E7's break-even (--breakeven,
+default breakeven.csv; definitions in DESIGN_NOTES.md). For E7, run this on the
+two hot-set workloads.
 """
 import argparse
 import os
@@ -30,6 +35,53 @@ def window(q, start, n_ops):
     after = [int(inside[-1][k]) for k in keys]
     return (sum(int(r["Block Bytes Read"]) + int(r["Bytes Written"]) for r in inside)
             + sum(x - y for x, y in zip(after, before)))
+
+
+W = 1.0  # weight of a written byte
+PAIRS = ("full", "reads")
+BREAKEVEN_COLUMNS = ("workdir,op,ops,predicted_full,predicted_reads,predicted_full_no_crun,"
+                     "predicted_reads_no_crun,k_full,censored_full,k_reads,censored_reads,k_seen,cut_short")
+
+
+def predicted_breakeven(row, cand):
+    """k* for both pairs, with the model's Saved and with c_run left out of it."""
+    write, avoided = float(cand["Write Bytes"]), float(cand["Avoided Bytes"])
+    out = []
+    for saved in (float(cand["Saved Bytes"]), float(cand["Obsolete Entries"]) * float(row["Entry Bytes"])):
+        for owed in (W * write - avoided, W * write):
+            out.append(max(0.0, owed) / saved if saved > 0 else (float("inf") if owed > 0 else 0.0))
+    return out  # full, reads, full_no_crun, reads_no_crun
+
+
+def measured_breakeven(none, merge, n_ops):
+    """(k_full, k_reads, k_seen) from paired replays whose first query is the
+    forced one. k counts later queries, each weighted by the fraction of the
+    merged range it covers. A k of None did not break even within n_ops."""
+    if [r["Op Index"] for r in none] != [r["Op Index"] for r in merge]:
+        raise SystemExit("paired replays ran different queries")
+    lo, hi = int(merge[0]["Start Key"]), int(merge[0]["End Key"])
+    first, cost = int(merge[0]["Op Index"]), W * int(merge[0]["Bytes Written"])
+    k, query, found = 0.0, 0, {}
+    for i, (a, b) in enumerate(zip(none, merge)):
+        if int(b["Op Index"]) >= first + n_ops:
+            break
+        if i:
+            overlap = min(hi, int(b["End Key"])) - max(lo, int(b["Start Key"]))
+            k += max(0, overlap) / (hi - lo)
+        query += int(a["Block Bytes Read"]) - int(b["Block Bytes Read"])
+        background = (int(a["Compaction Read Total"]) - int(b["Compaction Read Total"])
+                      + W * (int(a["Compaction Write Total"]) - int(b["Compaction Write Total"])))
+        for pair, saved in (("full", query + background), ("reads", query)):
+            if pair not in found and saved >= cost:
+                found[pair] = k
+    return found.get("full"), found.get("reads"), k
+
+
+def median_censored(values):
+    """Median with censored (None) entries ranked above every observed one."""
+    v = sorted(values, key=lambda x: float("inf") if x is None else x)
+    mid = v[(len(v) - 1) // 2]
+    return "censored" if mid is None else f"{mid:.2f}"
 
 
 def ranks(v):
@@ -54,7 +106,7 @@ def spearman(a, b):
     return num / den if den else float("nan")
 
 
-def replay(wd, engine, samples, ops, noise_frac, data, short):
+def replay(wd, engine, samples, ops, noise_frac, data, short, even, even_file):
     base = common.POLICIES["cb_full"] + ["--rr_settle", "1"]
     workload = os.path.join(wd, "workload.txt")
     full = os.path.join(wd, "workload.full.txt")
@@ -92,8 +144,10 @@ def replay(wd, engine, samples, ops, noise_frac, data, short):
     for k, op in enumerate(points):
         r = rows[op]
         i, j = r["Chosen Start Level"], r["Chosen End Level"]
-        net = next(float(c["Net Benefit"]) for c in cands
-                   if c["RQ Number"] == r["RQ Number"] and c["Start Level"] == i and c["End Level"] == j)
+        cand = next(c for c in cands
+                    if c["RQ Number"] == r["RQ Number"] and c["Start Level"] == i and c["End Level"] == j)
+        net = float(cand["Net Benefit"])
+        predicted = predicted_breakeven(r, cand)
         forced = [("none", "none"), ("cb", f"{i},{j}"), ("paper", "paper")]
         if int((k + 1) * noise_frac) > int(k * noise_frac):
             forced.append(("none2", "none"))
@@ -107,6 +161,13 @@ def replay(wd, engine, samples, ops, noise_frac, data, short):
             data[n].append((net, w["none"] - w["cb"], w["none"] - w["paper"], noise))
             print(wd, op, n, f"{net:.0f}", *data[n][-1][1:3], "" if noise is None else noise,
                   sep=",", flush=True)
+            k_full, k_reads, seen = measured_breakeven(runs["none"], runs["cb"], n)
+            even[n].append(dict(full=(predicted[0], k_full), reads=(predicted[1], k_reads)))
+            cells = [f"{x:.3f}" for x in predicted]
+            for k_pair in (k_full, k_reads):
+                cells += ["" if k_pair is None else f"{k_pair:.3f}", str(int(k_pair is None))]
+            print(wd, op, n, *cells, f"{seen:.3f}", int(op + n > len(lines)),
+                  sep=",", file=even_file, flush=True)
     shutil.rmtree(saved, ignore_errors=True)
     os.replace(full, workload)
 
@@ -118,6 +179,7 @@ def main():
     p.add_argument("--ops", type=int, nargs="+", default=[1000, 10000])
     p.add_argument("--noise-frac", type=float, default=0.3)
     p.add_argument("--engine", help="engine flags, if not the paper setup")
+    p.add_argument("--breakeven", default="breakeven.csv", help="E7 break-even rows go here")
     a = p.parse_args()
     engine = a.engine.split() if a.engine else common.ENGINE
 
@@ -125,8 +187,18 @@ def main():
     data = {n: [] for n in a.ops}
     short = {n: 0 for n in a.ops}
     share, extra = divmod(a.samples, len(a.workdirs))
-    for k, wd in enumerate(a.workdirs):
-        replay(os.path.abspath(wd), engine, share + (k < extra), a.ops, a.noise_frac, data, short)
+    even = {n: [] for n in a.ops}
+    with open(a.breakeven, "w") as even_file:
+        print(BREAKEVEN_COLUMNS, file=even_file)
+        for k, wd in enumerate(a.workdirs):
+            replay(os.path.abspath(wd), engine, share + (k < extra), a.ops, a.noise_frac, data, short,
+                   even, even_file)
+    for n, v in even.items():
+        for pair in PAIRS if v else ():
+            predicted = [x[pair][0] for x in v]
+            measured = [x[pair][1] for x in v]
+            print(f"N={n} break-even, {pair}: {measured.count(None)}/{len(v)} censored; "
+                  f"median k* predicted {median_censored(predicted)}, measured {median_censored(measured)}")
     for n, v in data.items():
         if not v:
             continue

@@ -747,6 +747,37 @@ point, so the factor is untested there. Likely cause of the low predictions
 (inferred, not tested): the decay normalization counts the query-free load, so
 the rate is underestimated for the first few half-lives after it.
 
+### E7 break-even (decided by the user)
+
+Measured from paired checkpoint replays (`scripts/eval/replay_e6.py`): the merge
+against a forced no-merge, from the same checkpoint, over the same next N
+operations, with no later query-driven compaction in either. Delta means
+no-merge minus merge, so positive is a saving. w = 1.
+
+| Pair | Predicted k* | Measured: smallest k where |
+| --- | --- | --- |
+| Full | (w * Write - AvoidedCost) / Saved | cumulative Δquery bytes + Δbackground (reads + w * writes) >= w * merge bytes written |
+| Reads only | w * Write / Saved | cumulative Δquery bytes >= w * merge bytes written |
+
+- AvoidedCost is the logged `Avoided`, already `(a_read + w * a_write) * Moved`.
+  A predicted k* below 0 is reported as 0, and as `inf` if Saved is 0.
+- A merge that does not break even within N operations is **censored**. N = 1K
+  and 10K are compared; the 1K window is a prefix of the 10K one, so only the
+  censoring can differ. `cut_short` marks windows the workload ended inside.
+- In the printed medians, censored merges rank above all observed ones.
+
+Choices made in implementing this (not part of the user's definition):
+
+- k counts the queries after the merging one, each weighted by the fraction of
+  the merged range it covers, to match Saved (per full-coverage query).
+- The merging query's own Δquery bytes are in the cumulative sum, at k = 0.
+- `Saved` includes `c_run * (j - i)`, which is not device bytes, so the
+  `*_no_crun` columns repeat both predictions with Saved = Obs * E.
+
+Limits of the measurement: query bytes leave out reads by background partial
+flush threads, which understates the merge's cost; background work is sampled at
+each query, so compaction after the last query in a window is missed.
+
 ### Build traps
 
 - A release build needs `-DUSE_RTTI=1`. The default (`AUTO`) enables RTTI in
