@@ -7,7 +7,9 @@ twice; the spread of those pairs is the noise floor applied to every point.
 
   replay_e6.py WORKDIR... [--samples 50] [--ops 1000 10000]
 
-Each WORKDIR needs workload.txt. If it has pick.csv (range_queries.csv of the E4
+Each WORKDIR needs workload.txt and the generator's workload.json (for the
+preload length). Engine flags default to the 8x setup; pass --engine otherwise.
+All bytes are counted from each replay's restore, which is after the preload. If it has pick.csv (range_queries.csv of the E4
 cb_full run of that workload), checkpoint positions are taken from it; otherwise
 one extra run finds them. --samples is split across the workdirs.
 """
@@ -52,11 +54,14 @@ def spearman(a, b):
     return num / den if den else float("nan")
 
 
-def replay(wd, engine, samples, ops, noise_frac, data):
+def replay(wd, engine, samples, ops, noise_frac, data, short):
     base = common.POLICIES["cb_full"] + ["--rr_settle", "1"]
     workload = os.path.join(wd, "workload.txt")
     full = os.path.join(wd, "workload.full.txt")
-    os.replace(workload, full)
+    if not os.path.exists(os.path.join(wd, "workload.json")):
+        raise SystemExit(f"{wd}: no workload.json, so the preload length is unknown")
+    if not os.path.exists(full):  # else an earlier attempt stopped part way
+        os.replace(workload, full)
     with open(full) as f:
         lines = f.readlines()
 
@@ -97,6 +102,7 @@ def replay(wd, engine, samples, ops, noise_frac, data):
         for n in ops:
             w = {name: window(v, 1, n) for name, v in runs.items()}
             noise = abs(w["none"] - w["none2"]) if "none2" in w else None
+            short[n] += op + n > len(lines)  # the workload ends inside the window
             data[n].append((net, w["none"] - w["cb"], w["none"] - w["paper"], noise))
             print(wd, op, n, f"{net:.0f}", *data[n][-1][1:3], "" if noise is None else noise,
                   sep=",", flush=True)
@@ -116,15 +122,18 @@ def main():
 
     print("workdir,op,ops,predicted_net,benefit_cb,benefit_paper,noise")
     data = {n: [] for n in a.ops}
+    short = {n: 0 for n in a.ops}
     share, extra = divmod(a.samples, len(a.workdirs))
     for k, wd in enumerate(a.workdirs):
-        replay(os.path.abspath(wd), engine, share + (k < extra), a.ops, a.noise_frac, data)
+        replay(os.path.abspath(wd), engine, share + (k < extra), a.ops, a.noise_frac, data, short)
     for n, v in data.items():
         if not v:
             continue
         noise = sorted(x[3] for x in v if x[3] is not None)
         floor = noise[int(0.9 * (len(noise) - 1))] if noise else 0
         regret = [pa - cb for _, cb, pa, _ in v if pa - cb > floor]
+        if short[n]:
+            print(f"# N={n}: {short[n]}/{len(v)} windows were cut short by the end of the workload")
         print(f"N={n}: noise floor (p90 of {len(noise)} pairs) {floor} bytes, max {noise[-1] if noise else 0}; "
               f"|benefit| above it in {sum(abs(x[1]) > floor for x in v)}/{len(v)}; "
               f"spearman(predicted, measured)={spearman([x[0] for x in v], [x[1] for x in v]):.3f}; "

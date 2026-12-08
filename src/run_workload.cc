@@ -221,6 +221,13 @@ int runWorkload(std::unique_ptr<DBEnv> &env) {
       db_snapshot_exist = true;
     }
 
+    // Separate from the check below: a run restored from a snapshot skips
+    // that one, but its tracker clock must still start here.
+    if (env->rr_load_ops > 0 &&
+        ith_op == static_cast<unsigned long>(env->rr_load_ops)) {
+      rr_tracker->RestartClock();
+    }
+
     if (env->rr_load_ops > 0 &&
         ith_op == static_cast<unsigned long>(env->rr_load_ops) &&
         !(env->GetSnapshotTillOp() >= ith_op + 1 && db_snapshot_exist)) {

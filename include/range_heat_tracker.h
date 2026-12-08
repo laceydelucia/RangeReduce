@@ -26,6 +26,12 @@ class RangeHeatTracker {
   // Quantile bucket boundaries from preload keys. Call before any operation.
   void SetBoundaries(std::vector<std::string> sample_keys);
 
+  // Restarts the operation clock, so that ExpectedFutureQueries' rate covers
+  // only the ops from here on. Call at the end of the preload. Counters keep
+  // their current (decayed) values; there must have been no queries yet, or
+  // their heat would be divided by too few ops.
+  void RestartClock();
+
   void OnInsert(const std::string& key);
   void OnOverwrite(const std::string& key);  // updates and deletes
   void OnQuery(const std::string& lo, const std::string& hi);

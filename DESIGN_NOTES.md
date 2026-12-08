@@ -710,26 +710,31 @@ The only copy is `scripts/eval/sets.json` (read by `run_eval.py`, which checks
 that the two are disjoint). `pilot` and `pilot_c_run_extra` are excluded from
 held-out results.
 
-### Frozen constants (use unchanged for E2-E7)
+### Constants
+
+None is final: all are to be refitted on the pilots at the new sizes, then used
+unchanged for E2-E7.
 
 | Constant | Value | Status |
 | --- | --- | --- |
-| F_hat horizon factor | 1.35 (x H = 10K ops) | frozen |
-| a_read, a_write, c_run | pending the pilot runs | not frozen |
+| F_hat horizon factor | 1.00 (x H = 10K ops), code default | refit pending |
+| a_read, a_write, c_run | pending the pilot runs | not fitted |
 
-Horizon factor: equal-weight (geometric) mean over the six pilots of measured /
-predicted overlapping queries, seeds 1-3. By workload: ow100 uniform 1.12,
-ow100 hotset 1.12, ow1 hotset 1.49, ow0.1 uniform 1.46, ow0.1 hotset 1.47,
-phase_shift 1.50. Seeds agree within 0.02. Limitation: only the ow100 streams
-are long enough for any query to have H ops of future; elsewhere "measured"
-means up to the end of the run, so the factor partly reflects run length.
+The 1.00 was fitted at the old sizes and with the preload counted on the
+tracker's clock. The clock now restarts after the preload (`--rr_load_ops`,
+`RangeHeatTracker::RestartClock`), which raises F_hat early in a run, so the
+refit must use the new behaviour. Right after the restart the rate rests on very
+few operations and F_hat is noisy.
 
-### F_hat refit on full-horizon decision points only (supersedes 1.35 above)
+An earlier factor of 1.35 is withdrawn: it was a geometric mean over all six
+pilots, most of whose streams were too short for any query to have H operations
+of future, so it partly reflected run length.
+
+### F_hat fit behind the 1.00
 
 Only queries with at least H = 10K operations ahead. One global factor, fitted
-on the two write-heavy pilots (20,000 queries each, the new 1x-overwrite size),
-the only pilot runs that have such points: **1.00** (frozen; the code default is
-still 1.35 and must be changed).
+on the two write-heavy pilots (20,000 queries each, the then 1x-overwrite size),
+the only pilot runs that have such points.
 
 | Regime | Predicted vs measured | Source |
 | --- | --- | --- |
@@ -741,6 +746,13 @@ At their real sizes (990-1800 operations) the other pilots have no full-horizon
 point, so the factor is untested there. Likely cause of the low predictions
 (inferred, not tested): the decay normalization counts the query-free load, so
 the rate is underestimated for the first few half-lives after it.
+
+### Build traps
+
+- A release build needs `-DUSE_RTTI=1`. The default (`AUTO`) enables RTTI in
+  debug builds only.
+- `make working_version/fast` can leave stale objects. After changing a header,
+  or if results make no sense, delete the target's object files and rebuild.
 
 ### 4x fallback (decided by the user in advance)
 
