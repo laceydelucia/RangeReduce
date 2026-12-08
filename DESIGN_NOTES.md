@@ -710,26 +710,31 @@ The only copy is `scripts/eval/sets.json` (read by `run_eval.py`, which checks
 that the two are disjoint). `pilot` and `pilot_c_run_extra` are excluded from
 held-out results.
 
-### Frozen constants (use unchanged for E2-E7)
+### Constants
+
+None is final: all are to be refitted on the pilots at the new sizes, then used
+unchanged for E2-E7.
 
 | Constant | Value | Status |
 | --- | --- | --- |
-| F_hat horizon factor | 1.35 (x H = 10K ops) | frozen |
-| a_read, a_write, c_run | pending the pilot runs | not frozen |
+| F_hat horizon factor | 1.00 (x H = 10K ops), code default | refit pending |
+| a_read, a_write, c_run | pending the pilot runs | not fitted |
 
-Horizon factor: equal-weight (geometric) mean over the six pilots of measured /
-predicted overlapping queries, seeds 1-3. By workload: ow100 uniform 1.12,
-ow100 hotset 1.12, ow1 hotset 1.49, ow0.1 uniform 1.46, ow0.1 hotset 1.47,
-phase_shift 1.50. Seeds agree within 0.02. Limitation: only the ow100 streams
-are long enough for any query to have H ops of future; elsewhere "measured"
-means up to the end of the run, so the factor partly reflects run length.
+The 1.00 was fitted at the old sizes and with the preload counted on the
+tracker's clock. The clock now restarts after the preload (`--rr_load_ops`,
+`RangeHeatTracker::RestartClock`), which raises F_hat early in a run, so the
+refit must use the new behaviour. Right after the restart the rate rests on very
+few operations and F_hat is noisy.
 
-### F_hat refit on full-horizon decision points only (supersedes 1.35 above)
+An earlier factor of 1.35 is withdrawn: it was a geometric mean over all six
+pilots, most of whose streams were too short for any query to have H operations
+of future, so it partly reflected run length.
+
+### F_hat fit behind the 1.00
 
 Only queries with at least H = 10K operations ahead. One global factor, fitted
-on the two write-heavy pilots (20,000 queries each, the new 1x-overwrite size),
-the only pilot runs that have such points: **1.00** (frozen; the code default is
-still 1.35 and must be changed).
+on the two write-heavy pilots (20,000 queries each, the then 1x-overwrite size),
+the only pilot runs that have such points.
 
 | Regime | Predicted vs measured | Source |
 | --- | --- | --- |
@@ -741,6 +746,96 @@ At their real sizes (990-1800 operations) the other pilots have no full-horizon
 point, so the factor is untested there. Likely cause of the low predictions
 (inferred, not tested): the decay normalization counts the query-free load, so
 the rate is underestimated for the first few half-lives after it.
+
+### E7 break-even (decided by the user)
+
+Measured from paired checkpoint replays (`scripts/eval/replay_e6.py`): the merge
+against a forced no-merge, from the same checkpoint, over the same next N
+operations, with no later query-driven compaction in either. Delta means
+no-merge minus merge, so positive is a saving. w = 1.
+
+| Pair | Predicted k* | Measured: smallest k where |
+| --- | --- | --- |
+| Full | (w * Write - AvoidedCost) / Saved | cumulative Δquery bytes + Δbackground (reads + w * writes) >= w * merge bytes written |
+| Reads only | w * Write / Saved | cumulative Δquery bytes >= w * merge bytes written |
+
+- AvoidedCost is the logged `Avoided`, already `(a_read + w * a_write) * Moved`.
+  A predicted k* below 0 is reported as 0, and as `inf` if Saved is 0.
+- A merge that does not break even within N operations is **censored**. N = 1K
+  and 10K are compared; the 1K window is a prefix of the 10K one, so only the
+  censoring can differ. `cut_short` marks windows the workload ended inside.
+- In the printed medians, censored merges rank above all observed ones.
+
+Further decisions by the user:
+
+- Coverage-weighted k is primary: queries after the merging one, each weighted
+  by the fraction of the merged range it covers. The raw number of overlapping
+  queries is reported beside it (`count_*`).
+- The merging query's extra reads count against the merge, at k = 0. **The
+  model's `Write` omits them**, so predicted k* is optimistic by that much.
+- The `*_no_crun` predictions (Saved = Obs * E) are the main result for now.
+- Compare measured per-query savings with Saved excluding c_run. If they match,
+  set c_run = 0 for the byte objective and drop that ablation. If measured is
+  larger, fit c_run in bytes from the excess per removed sorted run and make
+  the with-c_run columns primary.
+- Points whose window the workload cuts short are left out of the 1K vs 10K
+  comparison, and read-heavy E7 runs are lengthened (`gen_e7.py`,
+  `replay_e6.py --full-windows`).
+
+Choices made in implementing these (not the user's):
+
+- Measured saving per full-coverage query uses the first 10 overlapping queries,
+  before churn erodes the merge.
+- "Match" means the bootstrap 95% interval of measured / (Obs * E) contains 1.
+- A comparison point must have the longest window (10K) in full, so that both N
+  use the same merges.
+
+Query bytes here are the complete count defined below.
+
+Remaining limit: background work is sampled at each query, so compaction after
+the last query in a window is missed.
+
+### Query-read definition (changed 2026-12-08, before E0)
+
+The primary objective (all policies), E6, E7, the c_run measured-vs-Saved check,
+the per-phase summary and `crun_micro.py` use the **complete** count:
+`query_sst_read` in `RR_TOTALS`, `SST Bytes Read` per query.
+
+- Old count (`query_read`, `Block Bytes Read`): file bytes read by the query's
+  own thread. It leaves out RangeReduce's partial-flush threads.
+- For a query that merges, the complete count is the change in the
+  `LAST_LEVEL_READ_BYTES` + `NON_LAST_LEVEL_READ_BYTES` tickers from the pause of
+  background work to just before it resumes, so no compaction read can enter.
+- For every other query it is the thread's own count, which is already complete;
+  background compaction running beside it is not included.
+
+**Checks.** `common.check_reads` requires, for every query, complete = old +
+`Partial Flush Bytes Read` (counted separately by those threads), no partial
+flush reads on a RocksDB run, and `RR_TOTALS` equal to the row sums.
+`run_eval.py` applies it to every run; `check_reads.py` does the RocksDB and
+rho = 1/T pair. **Neither has run on the real engine; the C++ is not compiled.**
+
+**Earlier numbers that used the old count** (all in `FINDINGS.md`). Those from
+RangeReduce runs understate its reads:
+
+- "(a) rho=1/T / RocksDB": the query reads, query reads + all writes, and all
+  reads + all writes rows. The rho = 1/T side is too low.
+- "RESULT" table and the text under it: "extra reads in the compacting query"
+  (25K) is too low, so the measured net per compaction (+51K, +123K) is too high.
+
+Not affected: the c_run and `a` calibrations (RocksDB-only runs and compaction
+statistics), compaction and flush bytes, latencies, and the F_hat fit. "Later
+query reads saved" compares queries that do not merge, so it should stand.
+Figures taken before the iostats fix (`ITER_BYTES_READ`, `block_read_byte`, and
+the C1 runs) were already marked unreliable. `tests/diagnosis/` still reads the
+old column.
+
+### Build traps
+
+- A release build needs `-DUSE_RTTI=1`. The default (`AUTO`) enables RTTI in
+  debug builds only.
+- `make working_version/fast` can leave stale objects. After changing a header,
+  or if results make no sense, delete the target's object files and rebuild.
 
 ### 4x fallback (decided by the user in advance)
 

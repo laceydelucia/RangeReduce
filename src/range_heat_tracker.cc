@@ -62,6 +62,16 @@ double RangeHeatTracker::Coverage(size_t i, uint64_t lo, uint64_t hi) const {
   return std::min(1.0, std::max(0.0, overlap / (b_hi - b_lo)));
 }
 
+void RangeHeatTracker::RestartClock() {
+  for (Bucket& b : buckets_) {
+    Decay(b);
+    b.last_op = 0;
+  }
+  DecayGlobal();
+  global_last_op_ = 0;
+  op_count_ = 0;
+}
+
 void RangeHeatTracker::OnInsert(const std::string& key) {
   op_count_++;
   Bucket& b = buckets_[KeyToBucket(key)];

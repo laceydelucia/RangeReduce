@@ -577,6 +577,9 @@ class DBImpl : public DB {
   // Entry counts of the last installed query-driven compaction.
   uint64_t range_reduce_input_entries_ = 0;
   uint64_t range_reduce_output_entries_ = 0;
+  // File bytes read by this query's partial-flush threads, from their own
+  // iostats, as a cross-check on the global tickers. Written under mutex_.
+  uint64_t range_reduce_partial_flush_bytes_ = 0;
 
   virtual SequenceNumber GetLatestSequenceNumber() const override;
 

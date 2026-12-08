@@ -159,7 +159,27 @@ static void TestOverwriteCountResetsOnCompaction() {
   std::cout << "TestOverwriteCountResetsOnCompaction passed\n";
 }
 
+static void TestClockRestartIgnoresPreload() {
+  // A long preload must not dilute the query rate measured after it.
+  RangeHeatTracker t(16, 1000.0);
+  for (int i = 0; i < 100000; i++) t.OnInsert("zzz");
+  t.RestartClock();
+  for (int i = 0; i < 100; i++) {  // one query every 10 ops, under a half-life
+    if (i % 10 == 9) {
+      t.OnQuery("mmm", "mmm");
+    } else {
+      t.OnOverwrite("zzz");
+    }
+  }
+  // About 10 per 100 ops (slightly more: the latest query is brand new). With
+  // the preload on the clock this would be about 0.65.
+  const double f = t.ExpectedFutureQueries("mmm", "mmm", 100.0);
+  assert(f > 9.5 && f < 11.0);
+  std::cout << "TestClockRestartIgnoresPreload passed\n";
+}
+
 int main() {
+  TestClockRestartIgnoresPreload();
   TestInsertsLeaveOverwritesUnchanged();
   TestQuantileBucketsFollowKeys();
   TestOverwriteCountResetsOnCompaction();

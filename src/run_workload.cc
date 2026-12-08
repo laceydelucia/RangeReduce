@@ -124,6 +124,7 @@ int runWorkload(std::unique_ptr<DBEnv> &env) {
   }
   long rq_seen = 0;
   uint64_t total_query_block_bytes = 0;
+  uint64_t total_query_sst_bytes = 0;  // partial-flush reads included
 
 #ifdef DOSTO
   if (env->debugging) {
@@ -178,7 +179,8 @@ int runWorkload(std::unique_ptr<DBEnv> &env) {
          "Block Bytes Read, Skipped Entries, Sorted Runs, F, d, o_hat, "
          "O, Overwrites Since Compaction, Entry Bytes, Input Entries, "
          "Output Entries, Op Index, Compaction Read Total, "
-         "Compaction Write Total, Flush Write Total, Pending Debt"
+         "Compaction Write Total, Flush Write Total, Pending Debt, "
+         "SST Bytes Read, Partial Flush Bytes Read"
       << std::endl;
   unsigned long rqnumber = 0;
 
@@ -219,6 +221,13 @@ int runWorkload(std::unique_ptr<DBEnv> &env) {
       }
       SnapshotDB(env, buffer);
       db_snapshot_exist = true;
+    }
+
+    // Separate from the check below: a run restored from a snapshot skips
+    // that one, but its tracker clock must still start here.
+    if (env->rr_load_ops > 0 &&
+        ith_op == static_cast<unsigned long>(env->rr_load_ops)) {
+      rr_tracker->RestartClock();
     }
 
     if (env->rr_load_ops > 0 &&
@@ -518,6 +527,12 @@ int runWorkload(std::unique_ptr<DBEnv> &env) {
       const RangeQueryDiagnostics *diag = it->GetRangeReduceDiagnostics();
       assert(diag != nullptr);
 
+      // A merging query also reads on partial-flush threads, which the
+      // thread-local block_bytes misses.
+      const uint64_t sst_bytes_read =
+          diag->sst_bytes_read > 0 ? diag->sst_bytes_read : block_bytes;
+      total_query_sst_bytes += sst_bytes_read;
+
       ++rqnumber;
       (*rqstats) << rqnumber << ", " << start_key << ", " << end_key << ", ";
       switch (diag->policy) {
@@ -563,7 +578,8 @@ int runWorkload(std::unique_ptr<DBEnv> &env) {
                  << options.statistics->getTickerCount(FLUSH_WRITE_BYTES) -
                         base.flush_write
                  << ", "
-                 << static_cast<int64_t>(PendingDebt(db) - base.debt)
+                 << static_cast<int64_t>(PendingDebt(db) - base.debt) << ", "
+                 << sst_bytes_read << ", " << diag->partial_flush_bytes_read
                  << std::endl;
 
       {
@@ -692,7 +708,8 @@ int runWorkload(std::unique_ptr<DBEnv> &env) {
               << " rr_write=" << tick(RANGEREDUCE_FILE_WRITE_BYTES)
               << " pending_debt=" << PendingDebt(db) - std::min(base.debt, PendingDebt(db))
               << " sst_bytes=" << sst_bytes
-              << " sst_bytes_load=" << base.sst_bytes << std::endl
+              << " sst_bytes_load=" << base.sst_bytes
+              << " query_sst_read=" << total_query_sst_bytes << std::endl
               << cfstats << std::endl;
   }
 

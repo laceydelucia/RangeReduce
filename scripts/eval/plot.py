@@ -2,8 +2,9 @@
 """E8 figures (needs matplotlib): heatmap of the objective normalized to
 RocksDB, and phase-shift lines over time.
 
-  plot.py OUT
+  plot.py [OUT] [--e6 replay.csv] [--e7 hot.csv away.csv]
 """
+import argparse
 import json
 import os
 import sys
@@ -18,8 +19,73 @@ from matplotlib.colors import TwoSlopeNorm
 import common
 
 
+BLUE, GRAY = "#2a78d6", "#8a8a8a"
+
+
+def plot_e6(path):
+    """Predicted Net against measured benefit, and the paper's regret, per N.
+    Reads replay_e6.py's output (its summary lines are skipped)."""
+    with open(path) as f:
+        fields = [line.rstrip("\n").split(",") for line in f]
+    data = defaultdict(list)  # N -> (predicted, benefit_cb, benefit_paper)
+    for r in fields:
+        if len(r) == 7 and r[1].isdigit():
+            data[int(r[2])].append(tuple(float(x) for x in r[3:6]))
+    if not data:
+        sys.exit(f"{path}: no replay rows")
+    fig, axes = plt.subplots(len(data), 2, figsize=(10, 4 * len(data)), squeeze=False)
+    for (left, right), (n, v) in zip(axes, sorted(data.items())):
+        left.scatter([x[0] / 1e6 for x in v], [x[1] / 1e6 for x in v], s=24, color=BLUE)
+        left.axhline(0, color=GRAY, lw=0.8)
+        left.set_xlabel("predicted Net (MB)")
+        left.set_ylabel("measured benefit (MB)")
+        left.set_title(f"N = {n} ops, {len(v)} decisions")
+        right.hist([(x[2] - x[1]) / 1e6 for x in v], bins=20, color=BLUE, edgecolor="white")
+        right.axvline(0, color=GRAY, lw=0.8)
+        right.set_xlabel("paper's benefit minus cost-benefit's (MB)")
+        right.set_ylabel("decisions")
+        right.set_title("regret (right of zero: paper's choice was better)")
+    save(fig, os.path.splitext(path)[0] + ".png")
+
+
+def plot_e7(paths):
+    """One panel per lifetime_e7.py output: bytes read by each repeat, relative
+    to that compaction's first repeat, against overwrites since."""
+    fig, axes = plt.subplots(1, len(paths), figsize=(5 * len(paths), 4), sharey=True, squeeze=False)
+    for ax, path in zip(axes[0], paths):
+        curves = defaultdict(list)
+        for r in common.read_csv(path):
+            curves[r["compaction_query"]].append((int(r["overwrites_since"]), int(r["bytes_read"])))
+        for v in curves.values():
+            if v[0][1]:
+                ax.plot([x for x, _ in v], [y / v[0][1] for _, y in v], color=BLUE, alpha=0.3, lw=1,
+                        marker="." if len(v) == 1 else None)
+        ax.axhline(1, color=GRAY, lw=0.8)
+        ax.set_title(f"{os.path.basename(path)}: {len(curves)} compactions")
+        ax.set_xlabel("overwrites in range since compaction")
+    axes[0][0].set_ylabel("bytes read / first repeat's")
+    save(fig, os.path.splitext(paths[0])[0] + "_decay.png")
+
+
+def save(fig, path):
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    print("wrote", path)
+
+
 def main():
-    out = sys.argv[1]
+    p = argparse.ArgumentParser()
+    p.add_argument("out", nargs="?", help="results directory: heatmap and phase shift")
+    p.add_argument("--e6", help="saved output of replay_e6.py")
+    p.add_argument("--e7", nargs="+", help="saved outputs of lifetime_e7.py")
+    a = p.parse_args()
+    if a.e6:
+        plot_e6(a.e6)
+    if a.e7:
+        plot_e7(a.e7)
+    if not a.out:
+        return
+    out = a.out
     rows = [json.loads(l) for l in open(os.path.join(out, "results.jsonl"))]
     cells = defaultdict(list)
     for r in rows:

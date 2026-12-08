@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
 """E1/E3/E4/E5 runner.
 
-  run_eval.py OUT --suite e1|e3|e4|e5|e4lat [--keys N] [--queries N] [--jobs N]
+  run_eval.py OUT --suite e1|e3|e4|e5|e4lat [--scale 8|4] [--keys N]
+              [--queries N] [--jobs N]
+
+--scale is the shrink factor from the paper's setup: 8 (default) is 250K keys
+and a 512 KB buffer, 4 is 500K keys and 1 MB. At 4 the ow100_* workloads get
+5,000 queries, so that their overwrites reach 1x the load. 4x results go to
+OUT/bin-<hash>-4x/.
 
 Everything goes under OUT/bin-<hash of the executable>/, so results from
 different builds never mix; point summarize.py and plot.py there. cache.jsonl
@@ -86,14 +92,33 @@ def plan(args):
     return g, runs
 
 
+# Shrink factor -> preload keys, buffer pages (-P).
+SCALES = {8: (250_000, 128), 4: (500_000, 256)}
+QUERIES = 2500
+
+
+def engine_flags(scale):
+    engine = list(common.ENGINE)
+    if not os.environ.get("RR_ENGINE"):
+        engine[engine.index("-P") + 1] = str(SCALES[scale][1])
+    return engine
+
+
+def query_count(workload, scale, override):
+    if override is not None:
+        return override
+    return 5000 if scale == 4 and workload.startswith("ow100_") else QUERIES
+
+
 def run_one(job):
     """One run in its own directory (and so its own DB). Returns a result row."""
-    wd, gen_flags, flags, key = job
+    wd, gen_flags, flags, engine, key = job
     shutil.rmtree(wd, ignore_errors=True)
     os.makedirs(wd, exist_ok=True)
     os.chdir(wd)  # safe: each worker is its own process
     gen_workload.main(gen_flags)
-    common.run_binary(wd, flags)
+    common.run_binary(wd, flags, engine)
+    common.check_reads(wd, rocksdb=flags[:2] == ["--rq", "0"])  # a failed check fails the run
     q = common.read_csv("range_queries.csv")
     lat = sorted(int(r["RQ Total Time"]) for r in q)
     levels = {}
@@ -119,9 +144,9 @@ def sha(data):
 GENERATOR_HASH = sha(open(gen_workload.__file__, "rb").read())
 
 
-def run_key(gen_flags, flags, seed, mode, binary_hash):
+def run_key(gen_flags, engine, flags, seed, mode, binary_hash):
     return "|".join([sha(json.dumps([GENERATOR_HASH, gen_flags]).encode()),
-                     " ".join(common.ENGINE + flags), f"seed={seed}", mode, binary_hash])
+                     " ".join(engine + flags), f"seed={seed}", mode, binary_hash])
 
 
 def read_jsonl(path):
@@ -140,17 +165,29 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("out")
     p.add_argument("--suite", choices=["e1", "e3", "e4", "e5", "e4lat"], required=True)
-    p.add_argument("--keys", type=int, default=250_000)
-    p.add_argument("--queries", type=int, default=2500)
+    p.add_argument("--scale", type=int, choices=sorted(SCALES), default=8)
+    p.add_argument("--keys", type=int, help="default: set by --scale")
+    p.add_argument("--queries", type=int, help=f"all workloads; default {QUERIES}, see --scale")
     p.add_argument("--jobs", type=int, default=max(1, os.cpu_count() // 2))
     p.add_argument("--only", help="substring filter on workload names")
     p.add_argument("--dry-run", action="store_true")
     args = p.parse_args()
+    args.keys = args.keys or SCALES[args.scale][0]
+    engine = engine_flags(args.scale)
 
     g, runs = plan(args)
     runs = [r for r in runs if not args.only or args.only in r[0]]
     if args.dry_run:
-        print(sum(r[3] for r in runs), "rows")
+        rows = sum(r[3] for r in runs)
+        # Rows with the same key share one run; E4's pulled rows reuse E3's.
+        pulled = sum(r[3] for r in runs if args.suite == "e4" and r[1] in E4_PULL)
+        by_queries = {}
+        for workload, _, _, reps in runs:
+            n = query_count(workload, args.scale, args.queries)
+            by_queries[n] = by_queries.get(n, 0) + reps
+        print(f"{args.suite} {args.scale}x: {rows} rows, {rows - pulled} runs, "
+              f"{len({r[0] for r in runs})} workloads, keys {args.keys}, "
+              f"rows by query count {by_queries}")
         return
     latency = args.suite == "e4lat"
     if latency:
@@ -161,7 +198,8 @@ def main():
     # Run a private copy, so a rebuild during the suite cannot mix binaries.
     with open(common.BINARY, "rb") as f:
         binary_hash = sha(f.read())
-    root = os.path.join(os.path.abspath(args.out), f"bin-{binary_hash}")
+    suffix = "" if args.scale == 8 else f"-{args.scale}x"
+    root = os.path.join(os.path.abspath(args.out), f"bin-{binary_hash}{suffix}")
     os.makedirs(root, exist_ok=True)
     frozen = os.path.join(root, "working_version")
     if not os.path.exists(frozen):
@@ -175,12 +213,13 @@ def main():
     mode = "latency" if latency else "bytes"
 
     def spec(workload):
-        return g[workload] + ["--keys", str(args.keys), "--queries", str(args.queries)]
+        n = query_count(workload, args.scale, args.queries)
+        return g[workload] + ["--keys", str(args.keys), "--queries", str(n)]
 
     def oracle_flags(workload):
         found = {}
         for pol in E3_POLICIES:
-            r = cache.get(run_key(spec(workload), common.POLICIES[pol], 1, "bytes", binary_hash))
+            r = cache.get(run_key(spec(workload), engine, common.POLICIES[pol], 1, "bytes", binary_hash))
             if not r:
                 sys.exit(f"{workload}/{pol} is not in the cache: run --suite e3 first (same binary)")
             found[pol] = common.objective(r)
@@ -189,19 +228,20 @@ def main():
     jobs, wanted = {}, []
     for workload, policy, extra, reps in runs:
         for rep in range(reps):
-            if (workload, policy, rep, args.keys, args.queries) in done:
+            queries = query_count(workload, args.scale, args.queries)
+            if (workload, policy, rep, args.keys, queries) in done:
                 continue
             name = policy.split(":")[0]
             flags = (oracle_flags(workload) if name == "oracle" else common.POLICIES[name]) + extra
-            key = run_key(spec(workload), flags, rep + 1, mode, binary_hash)
-            label = dict(workload=workload, policy=policy, rep=rep, keys=args.keys, queries=args.queries)
+            key = run_key(spec(workload), engine, flags, rep + 1, mode, binary_hash)
+            label = dict(workload=workload, policy=policy, rep=rep, keys=args.keys, queries=queries)
             wanted.append((key, label))
             if key in cache:
                 continue
             if args.suite == "e4" and name in E4_PULL:
                 sys.exit(f"{workload}/{policy} is not in the cache: run --suite e3 first (same binary)")
             jobs[key] = (os.path.join(root, "runs", sha(key.encode())),
-                         spec(workload) + ["--seed", str(rep + 1)], flags,
+                         spec(workload) + ["--seed", str(rep + 1)], flags, engine,
                          dict(key=key, keys=args.keys, jobs=args.jobs))
 
     failed = 0

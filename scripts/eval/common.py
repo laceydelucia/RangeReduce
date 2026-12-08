@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BINARY = os.environ.get("RR_BIN", os.path.join(HERE, "../../build-release/bin/working_version"))
@@ -46,6 +47,29 @@ def run_binary(workdir, flags, engine=ENGINE, timeout=4 * 3600):
                        timeout=timeout)
 
 
+def restore_workload(wd):
+    """run_eval.py deletes workload.txt after a run; regenerate it from
+    workload.json (the generator is deterministic)."""
+    path = os.path.join(wd, "workload.txt")
+    if os.path.exists(path):
+        return
+    with open(os.path.join(wd, "workload.json")) as f:
+        meta = json.load(f)
+    del meta["phase_end_ops"]
+    argv = []
+    for k, v in meta.items():
+        flag = "--" + k.replace("_", "-")
+        if v is True:
+            argv.append(flag)
+        elif v is not False:
+            argv += [flag, str(v)]
+    # in a scratch directory, so wd's workload.json is left as it was
+    with tempfile.TemporaryDirectory(dir=wd) as tmp:
+        subprocess.run([sys.executable, os.path.join(HERE, "gen_workload.py"), *argv],
+                       cwd=tmp, check=True)
+        os.replace(os.path.join(tmp, "workload.txt"), path)
+
+
 def read_csv(path):
     with open(path) as f:
         return [{k.strip(): v.strip() for k, v in r.items()} for r in csv.DictReader(f)]
@@ -57,9 +81,30 @@ def totals(workdir):
     return {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", line)}
 
 
+def check_reads(workdir, rocksdb=False):
+    """Checks the complete query-read count of a finished run, row by row:
+    complete = old thread-local count + what the partial-flush threads counted
+    themselves. A compaction read leaking into it would break that. For plain
+    RocksDB the two counts must be equal. Returns (old, complete, partial)."""
+    q = read_csv(os.path.join(workdir, "range_queries.csv"))
+    old = new = partial = 0
+    for r in q:
+        o, c, p = (int(r[k]) for k in ("Block Bytes Read", "SST Bytes Read", "Partial Flush Bytes Read"))
+        if c != o + p or (rocksdb and p):
+            raise AssertionError(f"{workdir}, query {r['RQ Number']}: complete {c}, old {o}, partial flush {p}"
+                                 f"{' (RocksDB run)' if rocksdb else ''}")
+        old, new, partial = old + o, new + c, partial + p
+    t = totals(workdir)
+    if (t["query_read"], t["query_sst_read"]) != (old, new):
+        raise AssertionError(f"{workdir}: RR_TOTALS query_read={t['query_read']} "
+                             f"query_sst_read={t['query_sst_read']}, rows sum to {old} and {new}")
+    return old, new, partial
+
+
 def objective(t, w=1.0, compaction_reads=True):
-    """Device bytes read + w * bytes written."""
-    reads = t["query_read"] + (t["compact_read"] if compaction_reads else 0)
+    """Device bytes read + w * bytes written. Query reads include those of
+    RangeReduce's partial-flush threads (DESIGN_NOTES.md, 2026-12-08)."""
+    reads = t["query_sst_read"] +(t["compact_read"] if compaction_reads else 0)
     return reads + w * (t["flush_write"] + t["compact_write"] + t["rr_write"])
 
 

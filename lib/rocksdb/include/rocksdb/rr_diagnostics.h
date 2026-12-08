@@ -35,6 +35,12 @@ struct RangeQueryDiagnostics {
   // the files it deleted and in the files it wrote (boundary files included).
   uint64_t input_entries = 0;
   uint64_t output_entries = 0;
+  // Filled by Reset() for a query that merged: SST bytes read by every thread,
+  // partial-flush threads included, up to just before background work resumes.
+  // 0 for other queries.
+  uint64_t sst_bytes_read = 0;
+  // The partial-flush threads' share of it, counted by those threads.
+  uint64_t partial_flush_bytes_read = 0;
 };
 
 }  // namespace ROCKSDB_NAMESPACE

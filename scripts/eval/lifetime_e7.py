@@ -2,7 +2,9 @@
 """E7: bytes read by each repeat of a compacted range against overwrites landed
 in it since the compaction. Prints CSV.
 
-  lifetime_e7.py WORKDIR   (a finished run that still has workload.txt)
+  lifetime_e7.py WORKDIR   (a finished run; a deleted workload.txt is rebuilt)
+
+E7's break-even comes from paired replays instead: see replay_e6.py.
 """
 import bisect
 import sys
@@ -12,6 +14,7 @@ import common
 
 def main():
     wd = sys.argv[1]
+    common.restore_workload(wd)
     q = common.read_csv(f"{wd}/range_queries.csv")
     writes = []  # (op index, key)
     with open(f"{wd}/workload.txt") as f:
@@ -32,7 +35,7 @@ def main():
             while i < len(writes) and writes[i][0] < int(s["Op Index"]):
                 count += lo <= writes[i][1] < hi
                 i += 1
-            print(r["RQ Number"], s["RQ Number"], count, s["Block Bytes Read"], sep=",")
+            print(r["RQ Number"], s["RQ Number"], count, s["SST Bytes Read"], sep=",")
             if s["Compacted"] == "1":
                 break
 
