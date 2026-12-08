@@ -118,6 +118,7 @@ def run_one(job):
     os.chdir(wd)  # safe: each worker is its own process
     gen_workload.main(gen_flags)
     common.run_binary(wd, flags, engine)
+    common.check_reads(wd, rocksdb=flags[:2] == ["--rq", "0"])  # a failed check fails the run
     q = common.read_csv("range_queries.csv")
     lat = sorted(int(r["RQ Total Time"]) for r in q)
     levels = {}

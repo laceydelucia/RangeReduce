@@ -23,7 +23,7 @@ def phase_objectives(row, w, compaction_reads):
         qread = rrw = 0
         mark = last
         while i < len(q) and int(q[i]["Op Index"]) < end:
-            qread += int(q[i]["Block Bytes Read"])
+            qread += int(q[i]["SST Bytes Read"])
             rrw += int(q[i]["Bytes Written"])
             mark = tuple(int(q[i][k]) for k in ("Compaction Read Total", "Compaction Write Total", "Flush Write Total"))
             i += 1

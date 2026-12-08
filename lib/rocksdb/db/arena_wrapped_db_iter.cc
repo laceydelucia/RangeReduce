@@ -87,6 +87,7 @@ bool ArenaWrappedDBIter::CanPerformRangeQueryCompaction(
   db_impl_->range_reduce_marked_files_.clear();
   db_impl_->range_reduce_input_entries_ = 0;
   db_impl_->range_reduce_output_entries_ = 0;
+  db_impl_->range_reduce_partial_flush_bytes_ = 0;
 
   auto storage_info = cfd_->current()->storage_info();
 
@@ -444,6 +445,8 @@ Status ArenaWrappedDBIter::Reset(uint64_t& total_keys_read, bool& did_run_RR) {
     // Before ResumeBackgroundWork(), so no compaction reads are included.
     last_rq_diagnostics_.sst_bytes_read =
         SstBytesRead(db_impl_) - rr_sst_read_start_;
+    last_rq_diagnostics_.partial_flush_bytes_read =
+        db_impl_->range_reduce_partial_flush_bytes_;
   }
 
   db_impl_->range_reduce_seen_error_.store(false, std::memory_order_relaxed);

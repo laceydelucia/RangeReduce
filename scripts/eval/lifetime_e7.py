@@ -35,7 +35,7 @@ def main():
             while i < len(writes) and writes[i][0] < int(s["Op Index"]):
                 count += lo <= writes[i][1] < hi
                 i += 1
-            print(r["RQ Number"], s["RQ Number"], count, s["Block Bytes Read"], sep=",")
+            print(r["RQ Number"], s["RQ Number"], count, s["SST Bytes Read"], sep=",")
             if s["Compacted"] == "1":
                 break
 

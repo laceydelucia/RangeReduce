@@ -39,6 +39,8 @@ struct RangeQueryDiagnostics {
   // partial-flush threads included, up to just before background work resumes.
   // 0 for other queries.
   uint64_t sst_bytes_read = 0;
+  // The partial-flush threads' share of it, counted by those threads.
+  uint64_t partial_flush_bytes_read = 0;
 };
 
 }  // namespace ROCKSDB_NAMESPACE

@@ -645,8 +645,11 @@ void DBImpl::BackgroundCallPartialFlush(Env::Priority thread_pri) {
             CaptureCurrentFileNumberInPendingOutputs()));
     FlushReason reason;
 
+    const uint64_t bytes_read_before = IOSTATS(bytes_read);
     Status s = BackgroundPartialFlush(&made_progress, &job_context, &log_buffer,
                                       &reason, thread_pri);
+    range_reduce_partial_flush_bytes_ +=
+        IOSTATS(bytes_read) - bytes_read_before;
 
     // (shubham) below code is similar to BackgroundCallFlush
     if (!s.ok() && !s.IsShutdownInProgress() && !s.IsColumnFamilyDropped() &&

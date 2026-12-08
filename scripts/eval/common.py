@@ -81,9 +81,30 @@ def totals(workdir):
     return {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", line)}
 
 
+def check_reads(workdir, rocksdb=False):
+    """Checks the complete query-read count of a finished run, row by row:
+    complete = old thread-local count + what the partial-flush threads counted
+    themselves. A compaction read leaking into it would break that. For plain
+    RocksDB the two counts must be equal. Returns (old, complete, partial)."""
+    q = read_csv(os.path.join(workdir, "range_queries.csv"))
+    old = new = partial = 0
+    for r in q:
+        o, c, p = (int(r[k]) for k in ("Block Bytes Read", "SST Bytes Read", "Partial Flush Bytes Read"))
+        if c != o + p or (rocksdb and p):
+            raise AssertionError(f"{workdir}, query {r['RQ Number']}: complete {c}, old {o}, partial flush {p}"
+                                 f"{' (RocksDB run)' if rocksdb else ''}")
+        old, new, partial = old + o, new + c, partial + p
+    t = totals(workdir)
+    if (t["query_read"], t["query_sst_read"]) != (old, new):
+        raise AssertionError(f"{workdir}: RR_TOTALS query_read={t['query_read']} "
+                             f"query_sst_read={t['query_sst_read']}, rows sum to {old} and {new}")
+    return old, new, partial
+
+
 def objective(t, w=1.0, compaction_reads=True):
-    """Device bytes read + w * bytes written."""
-    reads = t["query_read"] + (t["compact_read"] if compaction_reads else 0)
+    """Device bytes read + w * bytes written. Query reads include those of
+    RangeReduce's partial-flush threads (DESIGN_NOTES.md, 2026-12-08)."""
+    reads = t["query_sst_read"] +(t["compact_read"] if compaction_reads else 0)
     return reads + w * (t["flush_write"] + t["compact_write"] + t["rr_write"])
 
 

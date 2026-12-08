@@ -84,7 +84,7 @@ def main():
             runs = {int(r["Sorted Runs"]) for r in rows}
             if runs != {k}:
                 raise SystemExit(f"k={k}: queries saw {sorted(runs)} sorted runs, wanted {k}")
-            got = [(float(r["Block Bytes Read"]), k, float(r["Actual RQ Time"])) for r in rows]
+            got = [(float(r["SST Bytes Read"]), k, float(r["Actual RQ Time"])) for r in rows]
             samples += got
             table[k, sel] = (mean(x[0] for x in got), median(x[2] for x in got))
 

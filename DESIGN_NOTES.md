@@ -790,15 +790,45 @@ Choices made in implementing these (not the user's):
 - A comparison point must have the longest window (10K) in full, so that both N
   use the same merges.
 
-Reads by partial-flush threads are counted: the `SST Bytes Read` column takes the
-`LAST_LEVEL_READ_BYTES` + `NON_LAST_LEVEL_READ_BYTES` tickers inside the
-iterator, from the pause of background work to just before it resumes. Only the
-break-even uses it. `query_read` in `RR_TOTALS`, and so the primary objective and
-E6, still leaves those reads out; `query_sst_read` has them. **Not yet compiled
-or checked on a run.**
+Query bytes here are the complete count defined below.
 
 Remaining limit: background work is sampled at each query, so compaction after
 the last query in a window is missed.
+
+### Query-read definition (changed 2026-12-08, before E0)
+
+The primary objective (all policies), E6, E7, the c_run measured-vs-Saved check,
+the per-phase summary and `crun_micro.py` use the **complete** count:
+`query_sst_read` in `RR_TOTALS`, `SST Bytes Read` per query.
+
+- Old count (`query_read`, `Block Bytes Read`): file bytes read by the query's
+  own thread. It leaves out RangeReduce's partial-flush threads.
+- For a query that merges, the complete count is the change in the
+  `LAST_LEVEL_READ_BYTES` + `NON_LAST_LEVEL_READ_BYTES` tickers from the pause of
+  background work to just before it resumes, so no compaction read can enter.
+- For every other query it is the thread's own count, which is already complete;
+  background compaction running beside it is not included.
+
+**Checks.** `common.check_reads` requires, for every query, complete = old +
+`Partial Flush Bytes Read` (counted separately by those threads), no partial
+flush reads on a RocksDB run, and `RR_TOTALS` equal to the row sums.
+`run_eval.py` applies it to every run; `check_reads.py` does the RocksDB and
+rho = 1/T pair. **Neither has run on the real engine; the C++ is not compiled.**
+
+**Earlier numbers that used the old count** (all in `FINDINGS.md`). Those from
+RangeReduce runs understate its reads:
+
+- "(a) rho=1/T / RocksDB": the query reads, query reads + all writes, and all
+  reads + all writes rows. The rho = 1/T side is too low.
+- "RESULT" table and the text under it: "extra reads in the compacting query"
+  (25K) is too low, so the measured net per compaction (+51K, +123K) is too high.
+
+Not affected: the c_run and `a` calibrations (RocksDB-only runs and compaction
+statistics), compaction and flush bytes, latencies, and the F_hat fit. "Later
+query reads saved" compares queries that do not merge, so it should stand.
+Figures taken before the iostats fix (`ITER_BYTES_READ`, `block_read_byte`, and
+the C1 runs) were already marked unreliable. `tests/diagnosis/` still reads the
+old column.
 
 ### Build traps
 

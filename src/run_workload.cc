@@ -180,7 +180,7 @@ int runWorkload(std::unique_ptr<DBEnv> &env) {
          "O, Overwrites Since Compaction, Entry Bytes, Input Entries, "
          "Output Entries, Op Index, Compaction Read Total, "
          "Compaction Write Total, Flush Write Total, Pending Debt, "
-         "SST Bytes Read"
+         "SST Bytes Read, Partial Flush Bytes Read"
       << std::endl;
   unsigned long rqnumber = 0;
 
@@ -579,7 +579,8 @@ int runWorkload(std::unique_ptr<DBEnv> &env) {
                         base.flush_write
                  << ", "
                  << static_cast<int64_t>(PendingDebt(db) - base.debt) << ", "
-                 << sst_bytes_read << std::endl;
+                 << sst_bytes_read << ", " << diag->partial_flush_bytes_read
+                 << std::endl;
 
       {
         for (const auto &c : diag->candidates) {

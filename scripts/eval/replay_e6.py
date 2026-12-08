@@ -33,7 +33,7 @@ def window(q, start, n_ops):
     keys = ("Compaction Read Total", "Compaction Write Total", "Flush Write Total")
     before = [int(q[start - 2][k]) for k in keys] if start > 1 else [0, 0, 0]
     after = [int(inside[-1][k]) for k in keys]
-    return (sum(int(r["Block Bytes Read"]) + int(r["Bytes Written"]) for r in inside)
+    return (sum(int(r["SST Bytes Read"]) + int(r["Bytes Written"]) for r in inside)
             + sum(x - y for x, y in zip(after, before)))
 
 
