@@ -96,6 +96,20 @@ class ArenaWrappedDBIter : public Iterator {
                  long long /*min_entries_shld_be_read_per_lvl*/) override;
   Status Reset(uint64_t& /*total_keys_read*/, bool& /*did_run_RR*/) override;
 
+  // See Iterator::SetRangeReduceParams. Stored into read_options_ so the
+  // next CanPerformRangeQueryCompaction() (triggered by Refresh) sees it.
+  void SetRangeReduceParams(RRPolicy policy, float lower_threshold,
+                            const RRScorerInputs& inputs) override {
+    read_options_.rr_policy = policy;
+    // Only rho moves per query; upper_threshold keeps the configured --ub.
+    read_options_.lower_threshold = lower_threshold;
+    read_options_.rr_inputs = inputs;
+  }
+
+  const RangeQueryDiagnostics* GetRangeReduceDiagnostics() const override {
+    return &last_rq_diagnostics_;
+  }
+
   void Init(Env* env, const ReadOptions& read_options,
             const ImmutableOptions& ioptions,
             const MutableCFOptions& mutable_cf_options, const Version* version,
@@ -127,6 +141,8 @@ class ArenaWrappedDBIter : public Iterator {
   // If this is nullptr, it means the mutable memtable does not contain range
   // tombstone when added under this DBIter.
   TruncatedRangeDelIterator** memtable_range_tombstone_iter_ = nullptr;
+  // Set by CanPerformRangeQueryCompaction(); see GetRangeReduceDiagnostics().
+  RangeQueryDiagnostics last_rq_diagnostics_;
 };
 
 // Generate the arena wrapped iterator class.

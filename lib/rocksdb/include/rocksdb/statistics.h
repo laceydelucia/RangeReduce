@@ -390,6 +390,11 @@ enum Tickers : uint32_t {
   RANGEREDUCE_FILE_FLUSH_COUNT,
   // Number of bytes flushed RangeReduce
   RANGEREDUCE_FILE_WRITE_BYTES,
+  // Number of times the RangeReduce overlap-mismatch guard discarded a
+  // consolidated output rather than install it (see TakecareOfLeftoverPart).
+  RANGEREDUCE_GUARD_ABORTS,
+  // Bytes of consolidated output discarded by that same guard.
+  RANGEREDUCE_GUARD_DISCARDED_BYTES,
 
   // Secondary cache statistics
   SECONDARY_CACHE_HITS,

@@ -1718,8 +1718,6 @@ bool LevelIterator::SkipEmptyFileForward() {
                      flevel_->files[file_index_]
                          .file_metadata->largest.user_key()) < 0) {
           // flevel_->files[file_index_].file_metadata->being_compacted = true;
-          db_impl_->range_query_last_level_ =
-              std::max(level_, db_impl_->range_query_last_level_);
           FileMetaData* file_meta = flevel_->files[file_index_].file_metadata;
           ROCKS_LOG_INFO(db_impl_->GetOptions().info_log,
                          "Partial flush request for kContainedRQ "

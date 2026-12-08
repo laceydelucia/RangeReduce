@@ -21,6 +21,18 @@ std::string GetSavedDBName(std::unique_ptr<DBEnv> &env) {
   return saved_db_dir.str();
 }
 
+// SST files are immutable, so checkpoints can share them instead of copying.
+static void LinkOrCopy(const std::filesystem::path &from,
+                       const std::filesystem::path &to) {
+  namespace fs = std::filesystem;
+  fs::remove(to);
+  if (from.extension() == ".sst") {
+    fs::create_hard_link(from, to);
+  } else {
+    fs::copy_file(from, to);
+  }
+}
+
 bool CheckSavedDBExistence(std::unique_ptr<DBEnv> &env,
                            std::unique_ptr<Buffer> &buffer) {
   namespace fs = std::filesystem;
@@ -56,8 +68,7 @@ bool MakeCopyOfSnapshot(std::unique_ptr<DBEnv> &env,
   for (const auto &entry : fs::directory_iterator(source_dir)) {
     if (fs::is_regular_file(entry)) {
       fs::path dest_file = destination_dir / entry.path().filename();
-      fs::copy_file(entry.path(), dest_file,
-                    fs::copy_options::overwrite_existing);
+      LinkOrCopy(entry.path(), dest_file);
     }
   }
   (*buffer) << "using snapshot db from: " << destination_dir.string()
@@ -79,8 +90,7 @@ void SnapshotDB(std::unique_ptr<DBEnv> &env, std::unique_ptr<Buffer> &buffer) {
   for (const auto &entry : fs::directory_iterator(source_dir)) {
     if (fs::is_regular_file(entry)) {
       fs::path dest_file = destination_dir / entry.path().filename();
-      fs::copy_file(entry.path(), dest_file,
-                    fs::copy_options::overwrite_existing);
+      LinkOrCopy(entry.path(), dest_file);
     }
   }
 

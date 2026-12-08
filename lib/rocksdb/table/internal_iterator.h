@@ -222,7 +222,8 @@ class InternalIteratorBase : public Cleanable {
   }
 
   // this is used for range queries
-  int level_;
+  // -1 for sources that are not an LSM level (e.g. memtables).
+  int level_ = -1;
 };
 
 using InternalIterator = InternalIteratorBase<Slice>;

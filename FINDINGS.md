@@ -1,0 +1,210 @@
+# Cost-benefit RangeReduce: findings log
+
+Handoff file for later sessions/agents. Last updated 2026-12-08, work in
+progress. Detail on earlier sessions is in `DESIGN_NOTES.md`.
+
+## Latest (sixth session, paused 2026-12-08 ~17:00 at the user's request)
+
+Read this section first; much below it describes older code and sizes.
+
+### The user's current instructions
+
+1. Re-time the optimized build on one pilot workload at the current (256 MB) size.
+2. Sizing: 2,500 range queries per workload, overwrites = ratio x queries;
+   >= 1x load required only for ow100; grid ow {100, 1, 0.01} x recurrence x
+   churn = 18 workloads.
+3. Shrink 8x (32 MB load, 512 KB buffer, SST target 8x smaller). Report the
+   level count. Run RocksDB vs rho=1/T on one workload and compare with C1's
+   256 MB results (direction, rough effect size, does query compaction
+   trigger). If they disagree, use 4x. (At 4x, ow100 with 2,500 queries is only
+   0.5x load: raise that with the user.)
+4. F_hat: code default 1.00 (done); test starting the tracker's operation clock
+   after the preload (not done).
+5. After scaling, refit and freeze F_hat, a_read, a_write (after-load phase of
+   the write-heavy pilots) and c_run on the pilots. c_run: if run counts do not
+   vary enough, microbenchmark (auto compaction off, flush k=1..8 memtables of
+   overlapping keys, bytes read per query vs k, two selectivities).
+6. Report the per-suite time estimate BEFORE starting E0 or E2.
+
+Earlier, still in force: report every metric and the primary objective as the
+change from a settled after-load snapshot.
+
+### State
+
+- Implemented, NEVER COMPILED: `--rr_load_ops` after-load snapshot (RR_LEVEL,
+  RR_TREE, delta RR_TOTALS and CSV columns), `F` flush op,
+  `--rr_no_auto_compaction`, factor 1.00; 8x defaults in scripts/eval
+  (keys 250K, queries 2500, -P 128), new grid, PILOT and LATENCY_SUBSET in
+  run_eval.py, phase_shift now has exactly --queries queries.
+- Implemented earlier, unit tests passed: Avoided = (a_read + w*a_write)*moved,
+  decay-normalized F_hat, `--rr_prior_only`, `--rr_a_read`.
+- Release build: configured in build-release/ (binary goes to
+  build-release/bin, which common.py uses by default); the compile was stopped
+  part way, no errors so far. `build/` is Debug (RocksDB at -O0), so all earlier
+  timings are unoptimized. Assert audit for NDEBUG: nothing with side effects.
+      cd build-release && make -C lib/rocksdb rocksdb -j8 && make working_version/fast
+- Not frozen: a_read, a_write (code still 0.0 and 5.2), c_run (still 1.1 MB).
+- F_hat refit at the OLD sizes gave 1.00 (write-heavy within 0.2%; ow1/ow0.1 27%
+  low, phase_shift 40% low on lengthened streams). Redo at the new sizes.
+- My choices the user has not confirmed: selectivity subset and insert_heavy
+  re-based on the new ratios; pilot and latency sets (see run_eval.py). These
+  differ from the list in DESIGN_NOTES.md; update it.
+- replay_e6.py was rewritten by another session (checkpoints, `--rr_snaps`);
+  I have not run it. Check it against the after-load deltas.
+- C1 (another session, unmodified Debug build, 256 MB, ow1 uniform, 900
+  queries): RocksDB 22 min, rho=1/T 25 min, `-lb 0` killed by SIGTERM after
+  ~8 min with 18 decision cells and no errors. Logs in .vstats/c1_*. Their query
+  read counter undercounts (no iostats), so compare reads with care.
+- Another Claude session (src-89) was idle; check ListAgents before editing.
+- Scratch (may be cleared):
+  /private/tmp/claude-501/s/470683620539/scratchpad/fit/ has f_fit.cc, f2.cc,
+  refit.py (offline F_hat fit using the real tracker).
+
+## Current task (earlier)
+
+1. Exclude range deletes from all evaluation workloads; record as an artifact
+   limitation in DESIGN_NOTES.md.
+2. Model changes: o_hat prior = overwrites since the bucket's last query-driven
+   compaction (non-decayed) / entries in range, capped; keep O[b] when there is
+   history; d stays decayed Q/(Q+Uow). c_run on by default, calibrated as in E1;
+   "c_run = 0" becomes an E5 ablation.
+3. Diagnose why cost_benefit never compacts at w = 1: (a) RocksDB vs rho=1/T on
+   the stress workload on the primary objective; (b) realized read reduction per
+   rho=1/T compaction over next K overlapping queries vs model Saved, with and
+   without c_run; (c) log F, d, o_hat and every term; confirm Avoided is on.
+   **Report the mis-estimated term before tuning anything. Keep w = 1.**
+
+## Status
+
+| Step | State |
+|---|---|
+| v2 model implemented, unit tests pass | done |
+| Calibrate a | done: stress 1.96, E1 5.2 (default) |
+| Calibrate c_run (E1 setup) | done: 1.1 MB (default); see caveat |
+| (a) RocksDB vs rho=1/T | done (table below) |
+| (b) realized vs predicted Saved per compaction | done (below) |
+| (c) terms at decision points | done (below) |
+| cost_benefit at w=1 under v2 model; C8 for all policies | it compacts; C8 clean: 21/21 (7 configs x 3 seeds), 30/30 repeats of the hung config |
+| DESIGN_NOTES.md (range-delete limitation, this session) | not started |
+| Set c_run and a defaults in include/db_env.h | done |
+
+## Things that were wrong (do not trust older numbers)
+
+- **The repo plan is the old spec.** `RangeReduce_Cost_Benefit_Plan_v2.md` (copied
+  from the user's Downloads) is current. Earlier "C5/C6 complete" was against v1.
+- **Key bucketing was `key mod B`**: 40 of 1024 buckets used; a whole query range
+  could map to one bucket. Now quantile boundaries from the preload.
+- **"Bytes Read" was ITER_BYTES_READ** (returned bytes only).
+- **perf_context.block_read_byte also undercounts** (misses readahead). Use
+  iostats_context.bytes_read. Any query-read figure produced with
+  block_read_byte is too low.
+
+## Findings so far (stress workload, `tests/gen_rr_stress.py`, seeds 1-5)
+
+- `--rr_settle 1` makes runs byte-identical across repeats, so paired runs with
+  `--rr_stop_after N` vs `N-1` isolate compaction N. Normal runs are noisy.
+- rho=1/T = `--lb 0.25` with no `--ub` (earlier `--lb .25 --ub .25` was not the
+  paper rule).
+- rho=1/T roughly halves background compaction reads and writes (settled):
+  4.55 MB query-driven writes saved 5.57 MB compaction writes and 6.36 MB
+  compaction reads.
+- **The model has no term for avoided compaction reads** (Avoided is writes only).
+- rho=1/T mean/p99 query latency is several times RocksDB's.
+- a = compaction bytes written / flush bytes / 4 levels = 1.96 (1.92-1.99).
+- **F is low**: mean 6.2 predicted vs 16.1 realized overlapping queries per H
+  (504 decisions). The code divides a decayed count by all ops so far; the
+  decay-correct normalization gives 9.2, still low. Not changed.
+- **o_hat moderately low**: predicted obsolete entries = 0.69 x actually dropped;
+  median per-decision error 48%.
+
+### (a) rho=1/T / RocksDB, mean over seeds 1-5 (below 1 = rho better), fixed counter
+
+| Metric | settled | normal (3 reps) |
+|---|---|---|
+| query reads | 0.83 | 0.87 |
+| compaction reads | 0.43 | 0.59 |
+| compaction writes | 0.49 | 0.66 |
+| query reads + all writes | 0.87 (0.85-0.88) | 0.96 (0.94-0.98) |
+| all reads + all writes | 0.75 (0.74-0.77) | 0.88 (0.86-0.91) |
+| mean query latency | 7.7 | 8.4 |
+
+So the paper's compactions paid off in bytes. In normal runs RocksDB also ends
+with ~0.9 MB pending compaction debt (rho: ~0.01 MB), not counted above.
+
+## How to run
+
+    export RR_DIAG_DIR=<scratch dir>; cp tests/diagnosis/* $RR_DIAG_DIR/
+    $RR_DIAG_DIR/run.sh <name> <seed> --rq 1 --lb 0.25 --rr_settle 1
+    # names used: cmp_{base,rho}_set_<seed>, cmp_{base,rho}_ns_<seed>_<rep>
+    python3 -I $RR_DIAG_DIR/compare.py    # also calib_a.py, inputs.py, crun.py
+
+Build (no cargo): `cd build && make -C lib/rocksdb rocksdb && make working_version/fast`.
+Flags added: `--rr_a --rr_c_run --rr_avoided_term --rr_settle --rr_stop_after`.
+`run.sh` already passes `-d 1 -P 8 -B 8 -T 4 -E 64`. `crun.py` reads a run named
+`e1` (`gen_e1.py`; flags `-T 6 -E 128 -B 32 -P 1024 --rq 0 --rr_settle 1`).
+
+## Calibration detail (E1 setup, RocksDB only, settled)
+
+- c_run by selectivity: 0.001 -> 81 KB (95% -31..879), 0.01 -> 114 KB (10..232),
+  0.1 -> 1.10 MB (0.85..1.43). Pooled weighted fit is not significant (-19 KB).
+  **Per-run cost scales with scan size (~3.5% of query bytes), so a constant
+  c_run is mis-specified.** The 1.1 MB default swamps small scans: the stress
+  workload's queries read only ~100-200 KB. Pass `--rr_c_run` there.
+- a: compaction write / flush = 10.4; over the 2 levels that received writes =
+  5.2 (per-level W-Amp 7.1, 4.0). Stress config: 1.96 over 4 levels.
+
+## Query latency (stress, normal runs)
+
+Per query, RocksDB vs rho=1/T, ms: refresh 2.6 vs 18.8, scan 3.9 vs 6.4, reset
+0 vs 29.1. Whole workload 10.9 s vs 14.8 s. Probably fixed per-file costs at
+this tiny scale (unverified).
+
+## RESULT: which term is mis-estimated (w = 1, v2 model)
+
+**cost_benefit now compacts at w=1** (62-85 compactions per stress run; rho=1/T
+~101). "Never compacts" belonged to the v1 formula plus the broken bucketing
+(not separated which mattered more).
+
+Per rho=1/T compaction, seed 2, 84 clean decisions, mean bytes, Avoided on
+(a=1.96):
+
+| Quantity | Model | Measured | Model/measured |
+|---|---|---|---|
+| Write | 43.8K | 50.4K | 0.87 |
+| Saved per full-coverage query, c_run=0 | 5.8K | 11.2K (K=10), 7.0K (K=100) | 0.5-0.8 |
+| same, with c_run=1.1MB | 1.45M | same | ~130-200 |
+| later query reads saved (F*d*Saved) | 24K | 63K | 0.38 |
+| background writes avoided (Avoided) | 34K | 63K | 0.54 |
+| background reads avoided | none | 71K | missing |
+| extra reads in the compacting query | none | 25K | missing |
+
+**Largest error: avoided background I/O** (34K modelled vs 134K measured: writes
+half, reads absent). Second: future read savings, about 2.5x low (F low; d
+discounts further). c_run at the E1 value is far too large at this scale.
+Write is about right. F mean 6.9, d 0.62, o_hat 0.16.
+
+Measured net per compaction: +51K (query reads only), +123K (all reads); but
+positive in only 47 and 56 of 84 decisions. The model's Net > 0 for the paper's
+interval in 61/84 (c_run=0), 83/84 (with c_run).
+
+Caveats: one clean seed. Seed 1 agrees roughly, but its full run diverged from
+its replays (a build ran alongside it; --rr_settle is not deterministic under
+load). Measured effects run to the end of a short (200-query) workload.
+
+## Deadlock found and fixed (pre-existing in HEAD)
+
+`Reset()` waited for partial flushes without holding mutex_, so
+TakecareOfLeftoverPart could run beside a flush job (opposite lock order).
+Fix: `DBImpl::WaitForPartialFlushes()`.
+
+## Evaluation code (scripts/eval/, mostly not run)
+
+gen_workload.py, run_eval.py (--suite e1|e3|e4|e5), summarize.py, replay_e6.py
+(--rr_force_at/--rr_force), lifetime_e7.py, plot.py (needs matplotlib, not
+installed). RR_ENGINE overrides engine flags; 100K keys needs a small buffer or
+nothing compacts. Missing: prior-only o_hat switch (E5), E6/E7 plots.
+
+`tests/diagnosis/` also holds `replay.sh <seed>` + `decisions.py <seed>
+[--identical]` (step b/c) and `hang.py` (C8 across 7 configs x 3 seeds, plus 30
+repeats). Copy the directory to `$RR_DIAG_DIR` first, and do not rebuild or
+load the machine while `replay.sh` runs.

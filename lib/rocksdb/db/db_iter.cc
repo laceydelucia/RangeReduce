@@ -129,6 +129,34 @@ bool DBIter::ParseKey(ParsedInternalKey* ikey) {
   }
 }
 
+// RangeReduce deletes the input files of a merge, tombstones included. Unless
+// nothing below the merged interval can hold an older version, the tombstone has
+// to move to the output or that older version becomes visible again.
+void DBIter::CarryTombstoneToRangeReduceOutput() {
+  if (db_impl_ == nullptr || !read_options_mutable_.enable_range_query_compaction ||
+      db_impl_->range_reduce_seen_error_.load(std::memory_order_relaxed) ||
+      ikey_.level < db_impl_->decision_cell_.GetStartLevel() ||
+      ikey_.level > db_impl_->decision_cell_.GetEndLevel() ||
+      user_comparator_.CompareWithoutTimestamp(
+          ikey_.user_key, Slice(read_options_mutable_.range_start_key)) < 0 ||
+      user_comparator_.CompareWithoutTimestamp(
+          ikey_.user_key, Slice(read_options_mutable_.range_end_key)) > 0) {
+    return;
+  }
+  if (!db_impl_->range_reduce_keep_tombstones_) {
+    return;
+  }
+  std::shared_ptr<RangeReduceOutputs> rroutput;
+  if (db_impl_
+          ->GetRangeReduceOutputs(db_impl_->range_query_last_level_, cfd_,
+                                  rroutput)
+          .ok()) {
+    rroutput->builder_->Add(iter_.key(), Slice());
+    rroutput->new_file_meta_->UpdateBoundaries(iter_.key(), Slice(),
+                                               ikey_.sequence, ikey_.type);
+  }
+}
+
 void DBIter::Next() {
   assert(valid_);
   assert(status_.ok());
@@ -143,7 +171,10 @@ void DBIter::Next() {
     if (s.ok()) {
       std::shared_ptr<TableBuilder> tmp_memtable = rroutput->builder_;
       ParsedInternalKey parsed_key;
-      assert(ParseInternalKey(iter_.key(), &parsed_key, true).ok());
+      const Status parse_s =
+          ParseInternalKey(iter_.key(), &parsed_key, true);
+      assert(parse_s.ok());
+      (void)parse_s;
       tmp_memtable->Add(iter_.key(), value());
       rroutput->new_file_meta_->UpdateBoundaries(
           iter_.key(), value(), parsed_key.sequence, parsed_key.type);
@@ -210,7 +241,10 @@ void DBIter::Next() {
       if (user_comparator_.CompareWithoutTimestamp(
               key(), Slice(read_options_mutable_.range_end_key)) == 0) {
         ParsedInternalKey parsed_key;
-        assert(ParseInternalKey(iter_.key(), &parsed_key, true).ok());
+        const Status parse_s =
+            ParseInternalKey(iter_.key(), &parsed_key, true);
+        assert(parse_s.ok());
+        (void)parse_s;
         tmp_memtable->Add(iter_.key(), value());
         rroutput->new_file_meta_->UpdateBoundaries(
             iter_.key(), value(), parsed_key.sequence, parsed_key.type);
@@ -392,6 +426,7 @@ bool DBIter::FindNextUserEntryInternal(bool skipping_saved_key,
           case kTypeSingleDeletion:
             // Arrange to skip all upcoming entries for this key since
             // they are hidden by this deletion.
+            CarryTombstoneToRangeReduceOutput();
             if (timestamp_lb_) {
               saved_key_.SetInternalKey(ikey_);
               saved_key_.SetLevel(ikey_.level);

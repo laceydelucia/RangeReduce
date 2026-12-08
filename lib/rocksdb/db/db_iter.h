@@ -251,6 +251,7 @@ class DBIter final : public Iterator {
   // Internal implementation of FindNextUserEntry().
   bool FindNextUserEntryInternal(bool skipping_saved_key, const Slice* prefix);
   bool ParseKey(ParsedInternalKey* key);
+  void CarryTombstoneToRangeReduceOutput();
   bool MergeValuesNewToOld();
 
   // If prefix is not null, we need to set the iterator to invalid if no more
