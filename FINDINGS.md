@@ -27,6 +27,24 @@ progress. Detail on earlier sessions is in `DESIGN_NOTES.md`.
   rr-cost-benefit (not master). Another agent works in
   .claude/worktrees/rr-side-tasks.
 
+## Handoff status (2026-12-08 evening)
+
+- Merged rr-side-tasks (tracker clock restart, E6/E7 scripts, query_sst_read
+  objective, check_reads.py, crun_micro.py, run_eval.py --scale 4). Unit tests,
+  python tests and check_reads pass on the merged build.
+- Review items 2 and 3 patch applied, tested and committed. Item 3 (live
+  end_key lost) was real: tests/gen_end_key.py lost one key per compaction
+  before it (15 of 15), none after. Item 2 error paths are not exercised by any
+  test. C8 21/21, 30 + 50 repeats clean. No build or run is left running.
+- Any timing or byte results from before this commit are from a build with
+  these bugs.
+- Remotes: push only to `private` (laceydelucia/RangeReduce). Never `origin`.
+- Open: C1 size comparison, -lb 0 check and release timings; C6 constants
+  (a_read, a_write, c_run, F_hat refit with the restarted clock); C8 replay
+  check (replaying "no compaction" reproduces the original run); C4 exact match
+  with the original build is not testable (nondeterminism); C7 not repeated on
+  current code.
+
 ## Latest (sixth session, paused 2026-12-08 ~17:00 at the user's request)
 
 Read this section first; much below it describes older code and sizes.

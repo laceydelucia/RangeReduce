@@ -436,6 +436,11 @@ Status ArenaWrappedDBIter::Reset(uint64_t& total_keys_read, bool& did_run_RR) {
   }
 
   if (db_impl_->read_options_.enable_range_query_compaction) {
+    if (!db_iter_->status().ok()) {
+      // The output is incomplete: keep the input files.
+      db_impl_->range_reduce_seen_error_.store(true,
+                                               std::memory_order_relaxed);
+    }
     db_impl_->rq_done.store(true);
     db_impl_->WaitForPartialFlushes();
     db_impl_->TakecareOfLeftoverPart(cfd_);

@@ -434,6 +434,13 @@ Status DBImpl::BackgroundPartialFlush(bool* made_progress,
     FileMetaData* file_meta = flush_req.meta_data;
     int level = flush_req.level;
 
+    if (range_reduce_seen_error_.load(std::memory_order_relaxed)) {
+      for (const auto& iter : flush_req.cfd_to_max_mem_id_to_persist) {
+        iter.first->UnrefAndTryDelete();
+      }
+      continue;
+    }
+
     if (overlap_type == RQueryFileOverlap::kHeadOverlap &&
         level == range_query_last_level_ &&
         !rq_done.load(std::memory_order_relaxed)) {
@@ -616,6 +623,13 @@ Status DBImpl::BackgroundPartialFlush(bool* made_progress,
           new_file_meta->UpdateBoundaries(key, value, parsed_key.sequence,
                                           parsed_key.type);
         }
+      }
+      // A read error ends the copy loops like end of file does.
+      if (!file_iter->status().ok()) {
+        ROCKS_LOG_ERROR(immutable_db_options_.info_log,
+                        "RangeReduce partial flush failed to read: %s",
+                        file_iter->status().ToString().c_str());
+        range_reduce_seen_error_.store(true, std::memory_order_relaxed);
       }
       ROCKS_LOG_INFO(immutable_db_options_.info_log,
                      "Completed processing for Level %d OldFileNo: #%" PRIu64
@@ -940,15 +954,28 @@ void DBImpl::TakecareOfLeftoverPart(ColumnFamilyData* cfd_) {
           continue;
         }
         cfd = rr_output->cfd_;
-        tmp_memtable->Finish();
+        const Status finish_s = tmp_memtable->Finish();
         output_entries += tmp_memtable->NumEntries();
         new_file_meta->fd.file_size = tmp_memtable->FileSize();
         new_file_meta->tail_size = tmp_memtable->GetTailSize();
         new_file_meta->user_defined_timestamps_persisted =
             static_cast<bool>(tmp_memtable->GetTableProperties()
                                   .user_defined_timestamps_persisted);
-        fswriteable_file->Flush();
-        fswriteable_file->Sync(true);
+        IOStatus io_s = fswriteable_file->Flush();
+        if (io_s.ok()) {
+          io_s = fswriteable_file->Sync(true);
+        }
+        if (io_s.ok()) {
+          io_s = fswriteable_file->Close();
+        }
+        if (!finish_s.ok() || !io_s.ok()) {
+          // Finish the other builders; nothing gets installed.
+          ROCKS_LOG_ERROR(immutable_db_options_.info_log,
+                          "RangeReduce output failed: %s / %s",
+                          finish_s.ToString().c_str(),
+                          io_s.ToString().c_str());
+          range_reduce_seen_error_.store(true, std::memory_order_relaxed);
+        }
         fswriteable_file.reset();
         add_files_->AddFile(level, *new_file_meta);
 
@@ -1103,6 +1130,13 @@ void DBImpl::ForegroundPartialFlush(ColumnFamilyData* cfd,
     sstable->Add(key, value);
     new_file_meta->UpdateBoundaries(key, value, parsed_key.sequence,
                                     parsed_key.type);
+  }
+  if (!file_iter->status().ok()) {
+    ROCKS_LOG_ERROR(immutable_db_options_.info_log,
+                    "RangeReduce partial flush failed to read: %s",
+                    file_iter->status().ToString().c_str());
+    range_reduce_seen_error_.store(true, std::memory_order_relaxed);
+    return;
   }
   ROCKS_LOG_INFO(immutable_db_options_.info_log,
                  "Foreground partial flush completed successfully for Level: "

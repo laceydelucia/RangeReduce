@@ -157,12 +157,43 @@ void DBIter::CarryTombstoneToRangeReduceOutput() {
   }
 }
 
+// range_end_key is inside the merged range, but the scan stops on it, so it is
+// written when the iterator arrives there, from Seek() or from Next().
+void DBIter::CarryEndKeyToRangeReduceOutput() {
+  if (db_impl_ == nullptr) {
+    return;  // Seek() runs on read-only DBs too
+  }
+  // Only an entry exactly at the end key is written here. Asking for an output
+  // without writing to it can leave an empty file, which fails the install.
+  if (!db_impl_->range_reduce_seen_error_.load(std::memory_order_relaxed) &&
+      read_options_mutable_.enable_range_query_compaction && Valid() &&
+      user_comparator_.CompareWithoutTimestamp(
+          key(), Slice(read_options_mutable_.range_end_key)) == 0 &&
+      key().level_ >= db_impl_->decision_cell_.GetStartLevel() &&
+      key().level_ <= db_impl_->decision_cell_.GetEndLevel()) {
+    std::shared_ptr<RangeReduceOutputs> rroutput;
+    Status s = db_impl_->GetRangeReduceOutputs(
+        db_impl_->range_query_last_level_, cfd_, rroutput);
+    if (s.ok()) {
+      ParsedInternalKey parsed_key;
+      const Status parse_s = ParseInternalKey(iter_.key(), &parsed_key, true);
+      assert(parse_s.ok());
+      (void)parse_s;
+      rroutput->builder_->Add(iter_.key(), value());
+      rroutput->new_file_meta_->UpdateBoundaries(
+          iter_.key(), value(), parsed_key.sequence, parsed_key.type);
+    }
+  }
+}
+
 void DBIter::Next() {
   assert(valid_);
   assert(status_.ok());
 
   if (!db_impl_->range_reduce_seen_error_.load(std::memory_order_relaxed) &&
       read_options_mutable_.enable_range_query_compaction && Valid() &&
+      user_comparator_.CompareWithoutTimestamp(
+          key(), Slice(read_options_mutable_.range_end_key)) < 0 &&
       key().level_ >= db_impl_->decision_cell_.GetStartLevel() &&
       key().level_ <= db_impl_->decision_cell_.GetEndLevel()) {
     std::shared_ptr<RangeReduceOutputs> rroutput;
@@ -227,27 +258,7 @@ void DBIter::Next() {
     local_stats_.bytes_read_ += (key().size() + value().size());
   }
 
-  // Only an entry exactly at the end key is written here. Asking for an output
-  // without writing to it can leave an empty file, which fails the install.
-  if (!db_impl_->range_reduce_seen_error_.load(std::memory_order_relaxed) &&
-      read_options_mutable_.enable_range_query_compaction && Valid() &&
-      user_comparator_.CompareWithoutTimestamp(
-          key(), Slice(read_options_mutable_.range_end_key)) == 0 &&
-      key().level_ >= db_impl_->decision_cell_.GetStartLevel() &&
-      key().level_ <= db_impl_->decision_cell_.GetEndLevel()) {
-    std::shared_ptr<RangeReduceOutputs> rroutput;
-    Status s = db_impl_->GetRangeReduceOutputs(
-        db_impl_->range_query_last_level_, cfd_, rroutput);
-    if (s.ok()) {
-      ParsedInternalKey parsed_key;
-      const Status parse_s = ParseInternalKey(iter_.key(), &parsed_key, true);
-      assert(parse_s.ok());
-      (void)parse_s;
-      rroutput->builder_->Add(iter_.key(), value());
-      rroutput->new_file_meta_->UpdateBoundaries(
-          iter_.key(), value(), parsed_key.sequence, parsed_key.type);
-    }
-  }
+  CarryEndKeyToRangeReduceOutput();
 }
 
 bool DBIter::SetBlobValueIfNeeded(const Slice& user_key,
@@ -1578,6 +1589,8 @@ void DBIter::Seek(const Slice& target) {
   if (!valid_) {
     return;
   }
+
+  CarryEndKeyToRangeReduceOutput();
 
   // Updating stats and perf context counters.
   if (statistics_ != nullptr) {
