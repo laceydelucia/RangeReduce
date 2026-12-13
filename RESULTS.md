@@ -966,3 +966,20 @@ logs/results_export/MEMSAFETY_AUDIT_versionA_2026-12-12.md: worker owns copies +
 - AddressSanitizer: NOT obtained. A trivial `int main(){}` built with /usr/bin/c++ -fsanitize=address hangs at startup on this machine (deadlock in the ASan runtime's init, before main; sample in logs/asan/sample.txt). Environment problem, not RangeReduce. Substitute: race stress with macOS MallocScribble/MallocPreScribble/MallocGuardEdges (weaker; catches many use-after-free/overflow cases but not all). Result below. No other LLVM installed; installing one needs ~1.5 GB of the 8 GB free.
 - Memory-safety audit (MEMSAFETY_AUDIT_versionA_2026-12-12.md) therefore stands as a manual audit plus these dynamic tests.
 - Malloc-debug stress (MallocScribble+PreScribble+GuardEdges, bin-e2-async, 60 s): VALID, 0 install failures, 206 RR commits, 124 overlapping bg compaction, no crash.
+
+## 2026-12-13 03:05 E14 rerun on bin-e2 (fixed wait): version A flag off (sync) vs on (async)
+Contended (32 threads, 128 q/s, 4 writers, 240 s), first-arrival, seeds 181-185 paired, all 10 runs VALID. Diff = async - sync, 95 % CI (t=2.776, n=5). logs/e14b.
+| metric | sync | async | paired diff | 95 % CI |
+|---|---|---|---|---|
+| admitted-query p50 latency (ms) | 176.2 | 91.0 | -85.2 (-48 %) | ±19.5 |
+| admitted-query p99 latency (ms) | 732 | 499 | -233 | ±819 (noise) |
+| slot hold mean (ms) | 176.3 | 192.0 | +15.7 | ±38.4 |
+| compactions/s (window) | 0.692 | 0.667 | -0.024 | ±0.038 |
+| RR compactions, whole run | 221.6 | 220.2 | -1.4 | ±5.9 |
+| purged MB, whole run | 823.9 | 822.7 | -1.2 | ±5.0 |
+| RR write MB, whole run | 4044.6 | 4046.7 | +2.1 | ±80.3 |
+| read amp | 1.082 | 1.082 | 0.000 | ±0.009 |
+| non-RR p50 (ms) | 27.0 | 27.6 | +0.6 | ±1.7 |
+| non-RR p99 (ms) | 170 | 269 | +99 | ±175 (not significant) |
+| overall p99 (ms) | 195 | 276 | +81 | ±180 (not significant) |
+Reading: version A cuts admitted-query latency at the median by about half (the query returns at scan end, ~85 ms earlier), reproducing the bin-e result (-90 ms) on the fixed build. It does not change throughput or total work (slot is still held until the tail finishes; hold is flat within noise), as designed. Only the median latency effect is significant. p99 values are too noisy to interpret (non-RR p99 +99 ms has a CI of ±175). Throughput gain needs version B (early slot release).
