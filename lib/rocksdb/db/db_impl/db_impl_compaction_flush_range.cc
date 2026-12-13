@@ -776,13 +776,14 @@ void DBImpl::UnschedulePartialFlushCallback(void* arg) {
 }
 
 void DBImpl::TryCleaningUpRangeReduce(ColumnFamilyData* cfd,
-                                      JobContext* job_context) {
+                                      JobContext* job_context,
+                                      RRCommitState& st) {
   ROCKS_LOG_WARN(immutable_db_options_.info_log,
                  "Seen error during RangeReduce porcess, cleaning up!");
-  only_deletes_->Clear();
+  st.only_deletes->Clear();
 
-  for (const auto& pair : range_reduce_outputs_) {
-    auto range_reduce_queue = range_reduce_outputs_[pair.first /* level */];
+  for (const auto& pair : st.outputs) {
+    auto range_reduce_queue = st.outputs[pair.first /* level */];
     while (!range_reduce_queue.empty()) {
       auto rr_output = range_reduce_queue.front();
       range_reduce_queue.pop();
@@ -819,30 +820,29 @@ void DBImpl::TryCleaningUpRangeReduce(ColumnFamilyData* cfd,
   TEST_SYNC_POINT("DBImpl::BackgroundCallFlush:ContextCleanedUp");
 
   cfd->UnrefAndTryDelete();
-  range_reduce_outputs_.clear();
+  st.outputs.clear();
   ROCKS_LOG_WARN(immutable_db_options_.info_log,
                  "Seen error during RangeReduce porcess, cleanup done!");
   return;
 }
 
-void DBImpl::TakecareOfLeftoverPart(ColumnFamilyData* cfd_) {
-  std::lock_guard<std::mutex> lock(range_reduce_outputs_mutex_);
-  rr_tp_finish_ms_ = rr_tp_sync_ms_ = rr_tp_props_ms_ = rr_tp_manifest_ms_ = rr_tp_install_ms_ = 0;
+void DBImpl::CommitRRState(ColumnFamilyData* cfd_, RRCommitState& st) {
+  st.tp_finish_ms = st.tp_sync_ms = st.tp_props_ms = st.tp_manifest_ms = st.tp_install_ms = 0;
   using TpClock = std::chrono::steady_clock;
   const auto tp_ms = [](TpClock::time_point a, TpClock::time_point b) {
     return std::chrono::duration<double, std::milli>(b - a).count();
   };
   JobContext job_context(next_job_id_.fetch_add(1), true);
-  if (range_reduce_seen_error_.load(std::memory_order_relaxed)) {
+  if (st.error.load(std::memory_order_relaxed)) {
     // FindObsoleteFiles needs mutex_, which TryCleaningUpRangeReduce also
     // releases around the purge.
     InstrumentedMutexLock l(&mutex_);
-    for (FileMetaData* f : rr_marked_files_) {
+    for (FileMetaData* f : st.marked) {
       f->being_compacted = false;
     }
-    rr_marked_files_.clear();
+    st.marked.clear();
     cfd_->Ref();  // TryCleaningUpRangeReduce drops one reference
-    TryCleaningUpRangeReduce(cfd_, &job_context);
+    TryCleaningUpRangeReduce(cfd_, &job_context, st);
     return;
   }
 
@@ -872,9 +872,9 @@ void DBImpl::TakecareOfLeftoverPart(ColumnFamilyData* cfd_) {
     };
     std::vector<PendingOut> pending;
     const bool par_sync = range_reduce::AdmissionConfig::Global().rr_parallel_sync;
-    for (const auto& pair : range_reduce_outputs_) {
+    for (const auto& pair : st.outputs) {
       int level = pair.first;
-      auto range_reduce_queue = range_reduce_outputs_[level];
+      auto range_reduce_queue = st.outputs[level];
       while (!range_reduce_queue.empty()) {
         auto rr_output = range_reduce_queue.front();
         range_reduce_queue.pop();
@@ -891,7 +891,7 @@ void DBImpl::TakecareOfLeftoverPart(ColumnFamilyData* cfd_) {
         RR_CRASH_POINT("rr_before_finish");
         const auto tp0 = TpClock::now();
         const Status finish_s = tmp_memtable->Finish();
-        rr_tp_finish_ms_ += tp_ms(tp0, TpClock::now());
+        st.tp_finish_ms += tp_ms(tp0, TpClock::now());
         RR_CRASH_POINT("rr_after_finish");
         new_file_meta->fd.file_size = tmp_memtable->FileSize();
         new_file_meta->tail_size = tmp_memtable->GetTailSize();
@@ -918,7 +918,7 @@ void DBImpl::TakecareOfLeftoverPart(ColumnFamilyData* cfd_) {
           }
         }
         fswriteable_file.reset();
-        rr_tp_sync_ms_ += tp_ms(tp1, TpClock::now());
+        st.tp_sync_ms += tp_ms(tp1, TpClock::now());
         po.io_s = io_s;
         pending.push_back(std::move(po));
       }
@@ -931,7 +931,7 @@ void DBImpl::TakecareOfLeftoverPart(ColumnFamilyData* cfd_) {
         RR_CRASH_POINT("rr_after_sync");
       }
     }
-    rr_tp_sync_ms_ += tp_ms(tpw, TpClock::now());
+    st.tp_sync_ms += tp_ms(tpw, TpClock::now());
     for (auto& pe : pending) {
       {
         int level = pe.level;
@@ -946,7 +946,7 @@ void DBImpl::TakecareOfLeftoverPart(ColumnFamilyData* cfd_) {
                           "RangeReduce output failed: %s / %s",
                           finish_s.ToString().c_str(),
                           io_s.ToString().c_str());
-          range_reduce_seen_error_.store(true, std::memory_order_relaxed);
+          st.error.store(true, std::memory_order_relaxed);
           continue;
         }
         add_files_->AddFile(level, *new_file_meta);
@@ -968,7 +968,7 @@ void DBImpl::TakecareOfLeftoverPart(ColumnFamilyData* cfd_) {
                 ". Error: %s FileSize: %" PRIu64 "\n",
                 new_file_meta->fd.GetNumber(), add_s.ToString().c_str(),
                 new_file_meta->fd.GetFileSize());
-            range_reduce_seen_error_.store(true, std::memory_order_relaxed);
+            st.error.store(true, std::memory_order_relaxed);
             continue;  // finish the other builders
           }
         }
@@ -989,12 +989,12 @@ void DBImpl::TakecareOfLeftoverPart(ColumnFamilyData* cfd_) {
     // in no version, so a forced full scan removes them, and the input files
     // marked in AddPartialFileFlushRequest become eligible again.
     auto discard = [&]() {
-      for (FileMetaData* f : rr_marked_files_) {
+      for (FileMetaData* f : st.marked) {
         f->being_compacted = false;
       }
-      rr_marked_files_.clear();
-      range_reduce_outputs_.clear();
-      only_deletes_->Clear();
+      st.marked.clear();
+      st.outputs.clear();
+      st.only_deletes->Clear();
       FindObsoleteFiles(&job_context, true /* force full scan */);
       if (job_context.HaveSomethingToDelete()) {
         mutex_.Unlock();
@@ -1004,7 +1004,7 @@ void DBImpl::TakecareOfLeftoverPart(ColumnFamilyData* cfd_) {
       job_context.Clean();
     };
 
-    if (range_reduce_seen_error_.load(std::memory_order_relaxed) ||
+    if (st.error.load(std::memory_order_relaxed) ||
         cfd == nullptr) {  // cfd is null if the query produced no output
       discard();
       return;
@@ -1012,7 +1012,7 @@ void DBImpl::TakecareOfLeftoverPart(ColumnFamilyData* cfd_) {
 
     // Deletes and adds go in one edit, so a failure leaves the old files.
     add_files_->SetColumnFamily(cfd_->GetID());
-    for (const auto& deleted : only_deletes_->GetDeletedFiles()) {
+    for (const auto& deleted : st.only_deletes->GetDeletedFiles()) {
       add_files_->DeleteFile(deleted.first, deleted.second);
     }
     // Inputs, read before the edit can drop the last reference to them.
@@ -1026,11 +1026,11 @@ void DBImpl::TakecareOfLeftoverPart(ColumnFamilyData* cfd_) {
     // unknown, not as 0 entries.
     const MutableCFOptions& mo = *cfd_->GetLatestMutableCFOptions();
     const auto tp2 = TpClock::now();
-    for (const FileMetaData* f : rr_marked_files_) {
+    for (const FileMetaData* f : st.marked) {
       in_bytes += f->fd.GetFileSize();
       std::shared_ptr<const TableProperties> tp;
       Status ps = cfd_->table_cache()->GetTableProperties(
-          file_options_, rr_read_options_, cfd_->internal_comparator(), *f,
+          file_options_, st.read_options, cfd_->internal_comparator(), *f,
           &tp, mo.block_protection_bytes_per_key, mo.prefix_extractor,
           false /* no_io */);
       if (ps.ok() && tp) {
@@ -1039,13 +1039,13 @@ void DBImpl::TakecareOfLeftoverPart(ColumnFamilyData* cfd_) {
         in_unknown++;
       }
     }
-    rr_tp_props_ms_ = tp_ms(tp2, TpClock::now());
+    st.tp_props_ms = tp_ms(tp2, TpClock::now());
     RR_CRASH_POINT("rr_before_logandapply");
     const auto tp3 = TpClock::now();
     ss = versions_->LogAndApply(cfd_, *cfd_->GetLatestMutableCFOptions(),
-                                rr_read_options_, add_files_.get(), &mutex_,
+                                st.read_options, add_files_.get(), &mutex_,
                                 directories_.GetDbDir());
-    rr_tp_manifest_ms_ = tp_ms(tp3, TpClock::now());
+    st.tp_manifest_ms = tp_ms(tp3, TpClock::now());
     if (!ss.ok()) {
       ROCKS_LOG_ERROR(immutable_db_options_.info_log,
                       "Failed to install RangeReduce output: %s",
@@ -1060,11 +1060,11 @@ void DBImpl::TakecareOfLeftoverPart(ColumnFamilyData* cfd_) {
 
     RecordTick(stats_, RANGEREDUCE_FILE_WRITE_BYTES, bytes_written);
     RecordTick(stats_, RANGEREDUCE_FILE_FLUSH_COUNT, files_flushed);
-    rr_last_write_bytes_ = bytes_written;
-    rr_last_in_bytes_ += in_bytes;  // += : reset when the slot is taken
-    rr_last_in_entries_ += in_entries;
-    rr_last_in_unknown_ += in_unknown;
-    rr_last_out_entries_ += out_entries;
+    st.last_write_bytes = bytes_written;
+    st.last_in_bytes += in_bytes;  // += : reset when the slot is taken
+    st.last_in_entries += in_entries;
+    st.last_in_unknown += in_unknown;
+    st.last_out_entries += out_entries;
 
     const auto tp4 = TpClock::now();
     SuperVersionContext* superversion_context =
@@ -1074,13 +1074,129 @@ void DBImpl::TakecareOfLeftoverPart(ColumnFamilyData* cfd_) {
     RR_CRASH_POINT("rr_after_install");
     cfd_->current()->storage_info()->ComputeCompactionScore(
         *cfd->ioptions(), *cfd_->GetLatestMutableCFOptions());
-    rr_tp_install_ms_ = tp_ms(tp4, TpClock::now());
+    st.tp_install_ms = tp_ms(tp4, TpClock::now());
     ROCKS_LOG_INFO(immutable_db_options_.info_log,
                    "Installed new SuperVersion and compaction score updated.");
-    rr_marked_files_.clear();  // deleted from the tree, nothing to unmark
-    range_reduce_outputs_.clear();
-    only_deletes_->Clear();
+    st.marked.clear();  // deleted from the tree, nothing to unmark
+    st.outputs.clear();
+    st.only_deletes->Clear();
   }
+}
+
+// Version A / synchronous path: the shared members are moved into a local state, committed, and the trace counters
+// copied back, with range_reduce_outputs_mutex_ held throughout as before.
+void DBImpl::TakecareOfLeftoverPart(ColumnFamilyData* cfd_) {
+  std::lock_guard<std::mutex> lock(range_reduce_outputs_mutex_);
+  RRCommitState st;
+  st.outputs = std::move(range_reduce_outputs_);
+  range_reduce_outputs_.clear();
+  st.only_deletes.reset(only_deletes_);
+  only_deletes_ = new VersionEdit();
+  st.marked = std::move(rr_marked_files_);
+  rr_marked_files_.clear();
+  st.read_options = rr_read_options_;
+  st.error.store(range_reduce_seen_error_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  st.last_write_bytes = rr_last_write_bytes_;
+  st.last_in_bytes = rr_last_in_bytes_;
+  st.last_in_entries = rr_last_in_entries_;
+  st.last_in_unknown = rr_last_in_unknown_;
+  st.last_out_entries = rr_last_out_entries_;
+  CommitRRState(cfd_, st);
+  rr_tp_finish_ms_ = st.tp_finish_ms;
+  rr_tp_sync_ms_ = st.tp_sync_ms;
+  rr_tp_props_ms_ = st.tp_props_ms;
+  rr_tp_manifest_ms_ = st.tp_manifest_ms;
+  rr_tp_install_ms_ = st.tp_install_ms;
+  rr_last_write_bytes_ = st.last_write_bytes;
+  rr_last_in_bytes_ = st.last_in_bytes;
+  rr_last_in_entries_ = st.last_in_entries;
+  rr_last_in_unknown_ = st.last_in_unknown;
+  rr_last_out_entries_ = st.last_out_entries;
+  range_reduce_seen_error_.store(st.error.load(std::memory_order_relaxed), std::memory_order_relaxed);
+}
+
+// Version B: called by the slot holder once the partial flushes are done. Moves the per-compaction state out of the
+// shared members (leaving them fresh for the next compaction) and returns this compaction's commit ticket.
+uint64_t DBImpl::DetachRRCommitState(RRCommitState* st) {
+  std::lock_guard<std::mutex> lock(range_reduce_outputs_mutex_);
+  st->outputs = std::move(range_reduce_outputs_);
+  range_reduce_outputs_.clear();
+  st->only_deletes.reset(only_deletes_);
+  only_deletes_ = new VersionEdit();
+  st->marked = std::move(rr_marked_files_);
+  rr_marked_files_.clear();
+  st->read_options = rr_read_options_;
+  st->error.store(range_reduce_seen_error_.exchange(false, std::memory_order_relaxed), std::memory_order_relaxed);
+  st->pending_output = std::move(rr_pending_output_);
+  std::lock_guard<std::mutex> l2(rr_commit_mu_);
+  ROCKS_LOG_INFO(immutable_db_options_.info_log,
+                 "[rr-b] detach ticket=%" PRIu64 " commits_in_flight=%" PRIu64, rr_commit_next_,
+                 rr_commit_next_ - rr_commit_serving_);
+  if (st->read_options.enable_range_query_compaction) {
+    // Extent of what this compaction touches: its query range plus every input file it marked (the remainder pieces of
+    // partially overlapped files are rewritten outside the query range).
+    std::string lo = st->read_options.range_start_key, hi = st->read_options.range_end_key;
+    for (const FileMetaData* f : st->marked) {
+      const std::string fs = f->smallest.user_key().ToString(), fl = f->largest.user_key().ToString();
+      if (fs < lo) lo = fs;
+      if (fl > hi) hi = fl;
+    }
+    // Every entry here is a commit that was in flight, or finished, since this compaction acquired the slot (entries
+    // older than that are pruned at acquire). Its scan used a tree that does not contain their outputs, so an
+    // overlap means its outputs could collide with theirs: give this compaction up before any manifest write.
+    for (const auto& r : rr_inflight_ranges_) {
+      if (!(r.second.first > hi || lo > r.second.second)) {
+        ROCKS_LOG_INFO(immutable_db_options_.info_log,
+                       "[rr-b] ticket=%" PRIu64 " overlaps commit ticket=%" PRIu64 ", discarding", rr_commit_next_, r.first);
+        st->error.store(true, std::memory_order_relaxed);
+        break;
+      }
+    }
+    rr_inflight_ranges_.push_back({rr_commit_next_, {lo, hi}});
+  }
+  return rr_commit_next_++;
+}
+
+void DBImpl::RRCapturePendingOutputs() {
+  InstrumentedMutexLock l(&mutex_);
+  rr_pending_output_.reset(new std::list<uint64_t>::iterator(CaptureCurrentFileNumberInPendingOutputs()));
+}
+
+void DBImpl::RRDropPendingOutputs(std::unique_ptr<std::list<uint64_t>::iterator>& p) {
+  if (!p) return;
+  InstrumentedMutexLock l(&mutex_);
+  ReleaseFileNumberFromPendingOutputs(p);
+}
+
+void DBImpl::RRWaitCommitTurn(uint64_t ticket) {
+  std::unique_lock<std::mutex> l(rr_commit_mu_);
+  if (rr_commit_serving_ != ticket) {
+    ROCKS_LOG_INFO(immutable_db_options_.info_log, "[rr-b] commit ticket=%" PRIu64 " waits for earlier commit", ticket);
+  }
+  rr_commit_cv_.wait(l, [&] { return rr_commit_serving_ == ticket; });
+}
+
+bool DBImpl::RRRangeOverlapsInflight(const std::string& s, const std::string& e) {
+  std::lock_guard<std::mutex> l(rr_commit_mu_);
+  // Slot holder, at acquire: forget commits that finished before this compaction began.
+  rr_inflight_ranges_.erase(
+      std::remove_if(rr_inflight_ranges_.begin(), rr_inflight_ranges_.end(),
+                     [&](const auto& r) { return r.first < rr_commit_serving_; }),
+      rr_inflight_ranges_.end());
+  ROCKS_LOG_INFO(immutable_db_options_.info_log, "[rr-b] acquire commits_pending=%" PRIu64,
+                 rr_commit_next_ - rr_commit_serving_);
+  for (const auto& r : rr_inflight_ranges_) {
+    if (!(r.second.first > e || s > r.second.second)) return true;
+  }
+  return false;
+}
+
+void DBImpl::RRFinishCommitTurn() {
+  {
+    std::lock_guard<std::mutex> l(rr_commit_mu_);
+    rr_commit_serving_++;
+  }
+  rr_commit_cv_.notify_all();
 }
 
 void DBImpl::ForegroundPartialFlush(ColumnFamilyData* cfd,

@@ -76,6 +76,7 @@ struct AdmissionConfig {
   double benefit_rel_min = 0.0;       // admit if predicted benefit / in-range entries >= this
   int score_mode = 0;                 // benefit-aware ranking score with benefit_topq: 0 = benefit fraction; 1 = mergeable entries (in-range - largest level) per predicted hold ms; 2 = mergeable entries
   double benefit_topq = 0.0;          // admit if that fraction is in the top q of the last 256 candidates (online quantile)
+  bool rr_early_release = false;      // version B (implies rr_async_tail): the worker moves the per-compaction state into a private struct and releases the slot before the commit; commits run in slot-acquire order
   bool rr_async_tail = false;         // version A: Reset() returns when the scan ends; a worker thread finishes the tail (flush wait, sync, manifest, install) and releases the slot
   bool rr_parallel_sync = false;      // sync+close each RR output file on its own thread at commit (outputs still durable before the manifest edit)
   double kq_cycle_ms = 0.0;           // >0: q = min(1, 1/k), k = qualifying arrival rate (4 s window) x this fixed slot cycle; replaces benefit_topq

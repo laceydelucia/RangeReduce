@@ -115,6 +115,10 @@ static void Child(const std::string& path, const char* point, int ready_fd,
     setenv("RR_CRASH_SKIP", std::to_string(seed % 10).c_str(), 1);
   }
   if (getenv("RR_ASYNC_TAIL")) range_reduce::AdmissionConfig::Global().rr_async_tail = true;  // version A
+  if (getenv("RR_EARLY_RELEASE")) {  // version B
+    range_reduce::AdmissionConfig::Global().rr_async_tail = true;
+    range_reduce::AdmissionConfig::Global().rr_early_release = true;
+  }
   std::unique_ptr<DBEnv> env = DBEnv::GetInstance();
   Options o; WriteOptions wo; ReadOptions ro;
   Configure(env, &o, &wo, &ro, path);

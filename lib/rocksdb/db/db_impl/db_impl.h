@@ -501,7 +501,8 @@ class DBImpl : public DB {
                                 Env::Priority thread_pri);
   void ForegroundPartialFlush(ColumnFamilyData* cfd, FileMetaData* file_meta,
                               int level);
-  void TryCleaningUpRangeReduce(ColumnFamilyData* cfd, JobContext *job_context);
+  struct RRCommitState;
+  void TryCleaningUpRangeReduce(ColumnFamilyData* cfd, JobContext *job_context, RRCommitState& st);
   void SchedulePartialFileFlush();
   void WaitForRRPartialFlushes();
   static void UnschedulePartialFlushCallback(void* arg);
@@ -536,6 +537,33 @@ class DBImpl : public DB {
                                std::shared_ptr<RangeReduceOutputs>& rroutput,
                                FileMetaData* file_meta = nullptr);
   void TakecareOfLeftoverPart(ColumnFamilyData* cfd_);
+
+  // Version B (--rr_early_release): everything one RangeReduce compaction needs to commit, moved out of the shared
+  // members so the next compaction can start while this one commits.
+  struct RRCommitState {
+    std::unordered_map<int, std::queue<std::shared_ptr<RangeReduceOutputs>>> outputs;
+    std::unique_ptr<VersionEdit> only_deletes{new VersionEdit()};
+    std::vector<FileMetaData*> marked;  // input files marked being_compacted; unmarked on discard
+    ReadOptions read_options;
+    std::atomic<bool> error{false};
+    std::unique_ptr<std::list<uint64_t>::iterator> pending_output;  // keeps this compaction's output file numbers out of obsolete-file scans
+    uint64_t last_write_bytes = 0, last_in_bytes = 0, last_in_entries = 0, last_in_unknown = 0, last_out_entries = 0;
+    double tp_finish_ms = 0, tp_sync_ms = 0, tp_props_ms = 0, tp_manifest_ms = 0, tp_install_ms = 0;
+  };
+  void CommitRRState(ColumnFamilyData* cfd_, RRCommitState& st);  // the commit; touches only st and DB-wide structures
+  // Slot holder, after the partial flushes are done: moves the shared per-compaction state into st and returns its commit ticket.
+  uint64_t DetachRRCommitState(RRCommitState* st);  // also registers st->read_options' query range as in flight until RRFinishCommitTurn
+  void RRCapturePendingOutputs();                               // slot holder, at acquire (early release only)
+  void RRDropPendingOutputs(std::unique_ptr<std::list<uint64_t>::iterator>& p);
+  void RRWaitCommitTurn(uint64_t ticket);
+  void RRFinishCommitTurn();
+  std::unique_ptr<std::list<uint64_t>::iterator> rr_pending_output_;  // holder only
+  std::mutex rr_commit_mu_;
+  std::condition_variable rr_commit_cv_;
+  uint64_t rr_commit_next_ = 0, rr_commit_serving_ = 0;
+  // Key ranges of compactions that have released the slot but not yet committed (ticket -> [start,end]).
+  std::vector<std::pair<uint64_t, std::pair<std::string, std::string>>> rr_inflight_ranges_;
+  bool RRRangeOverlapsInflight(const std::string& s, const std::string& e);
 
   std::unordered_map<int, std::queue<std::shared_ptr<RangeReduceOutputs>>>
       range_reduce_outputs_;

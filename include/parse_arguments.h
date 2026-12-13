@@ -166,6 +166,8 @@ int parse_arguments(int argc, char *argv[], std::unique_ptr<DBEnv> &env) {
       group1, "adm_adaptive_rate", "benefit+topq+score_mode: apply the top-q cutoff only while qualifying candidates arrive at >= this many per second (4 s window); else admit all [def: 0=off]", {"adm_adaptive_rate"});
   args::ValueFlag<double> adm_kq_cycle_cmd(
       group1, "adm_kq_cycle_ms", "benefit+score_mode: admit the top q = min(1, 1/k) of recent candidates, k = qualifying arrival rate (4 s) x this fixed slot cycle in ms [def: 0=off]", {"adm_kq_cycle_ms"});
+  args::ValueFlag<int> rr_early_release_cmd(
+      group1, "rr_early_release", "RangeReduce version B: release the slot before the commit (implies --rr_async_tail) [def: 0]", {"rr_early_release"});
   args::ValueFlag<int> rr_async_tail_cmd(
       group1, "rr_async_tail", "RangeReduce version A: the query returns at scan end; a worker finishes the commit tail and releases the slot [def: 0]", {"rr_async_tail"});
   args::ValueFlag<int> rr_parallel_sync_cmd(
@@ -337,6 +339,8 @@ int parse_arguments(int argc, char *argv[], std::unique_ptr<DBEnv> &env) {
     if (adm_score_mode_cmd) adm.score_mode = args::get(adm_score_mode_cmd);
     if (adm_topq_cmd) adm.benefit_topq = args::get(adm_topq_cmd);
     if (rr_async_tail_cmd) adm.rr_async_tail = args::get(rr_async_tail_cmd) != 0;
+    if (rr_early_release_cmd) adm.rr_early_release = args::get(rr_early_release_cmd) != 0;
+    if (adm.rr_early_release) adm.rr_async_tail = true;
     if (rr_parallel_sync_cmd) adm.rr_parallel_sync = args::get(rr_parallel_sync_cmd) != 0;
     if (adm_kq_cycle_cmd) adm.kq_cycle_ms = args::get(adm_kq_cycle_cmd);
     if (adm_adaptive_rate_cmd) adm.adaptive_rate = args::get(adm_adaptive_rate_cmd);

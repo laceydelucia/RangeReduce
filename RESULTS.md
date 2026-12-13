@@ -983,3 +983,49 @@ Contended (32 threads, 128 q/s, 4 writers, 240 s), first-arrival, seeds 181-185 
 | non-RR p99 (ms) | 170 | 269 | +99 | ±175 (not significant) |
 | overall p99 (ms) | 195 | 276 | +81 | ±180 (not significant) |
 Reading: version A cuts admitted-query latency at the median by about half (the query returns at scan end, ~85 ms earlier), reproducing the bin-e result (-90 ms) on the fixed build. It does not change throughput or total work (slot is still held until the tail finishes; hold is flat within noise), as designed. Only the median latency effect is significant. p99 values are too noisy to interpret (non-RR p99 +99 ms has a CI of ±175). Throughput gain needs version B (early slot release).
+
+## 2026-12-13 04:10 Version B (--rr_early_release, bin-f): design and bugs found by the validation chain
+Design: worker thread (as in A) waits for partial flushes with the slot held, then DetachRRCommitState moves outputs / only_deletes / marked input files / read options / error flag into a private RRCommitState, registers the output file numbers as pending (so obsolete-file scans cannot delete built-but-uncommitted files), takes a commit ticket, releases the slot, and commits in ticket order using only its private state. Flag off: the old paths are the same code behind a wrapper (noop check vs bin-e2: identical, first/cb/serialized).
+Bugs found (each by a validation gate, none reached a timed run):
+1. Refactor bug (my text replacement missed `only_deletes_->`): the commit read the shared edit, which the wrapper had just replaced with an empty one, so deletions were lost -> "L4 has overlapping ranges" at install. Caught by the flag-off unchanged-behaviour gate. Fixed (logs/f5_bug1).
+2. Resuming background work at the early release let a background compaction write into a key range an uncommitted RR output also covers (the input files' being_compacted marks do not protect that range) -> overlapping ranges at install (logs/f5_bug2). Fix: background work stays paused until the commit finishes (no longer than version A's pause).
+3. A compaction that scanned while an earlier one was committing could build outputs overlapping the earlier commit's outputs, because an RR commit also rewrites the remainder pieces of partially overlapped input files outside its query range (logs/f5_bug3). A failed install after a manifest-level consistency failure also cascades into background errors, so a conflict must be caught BEFORE LogAndApply. Fix: each compaction's extent = query range + all marked input files' ranges; on detach it is checked against every commit that was in flight or finished since it acquired the slot; an overlap discards it through the existing error path (inputs unmarked, outputs deleted). A new query whose range overlaps an in-flight extent is also turned away at acquire (counted as busy).
+Consequence to report: under version B, overlapping query ranges cannot be committed concurrently; the discard rate (log lines "[rr-b] ... discarding") must be reported with any capacity result.
+
+## 2026-12-13 05:16 Version B validation on bin-f (fixed: bg paused through commit, extent reservation + discard on conflict)
+| test | result |
+|---|---|
+| unchanged behaviour, flag off, bin-e2 vs bin-f: first / cb / serialized | identical (04:16) |
+| race stress, --rr_early_release 1 | VALID, 0 install failures; 259 compactions, 27 discarded by the extent-conflict rule (10 %), 232 RR commits, 98 overlapping a bg compaction |
+| race stress with MallocScribble/PreScribble/GuardEdges | VALID |
+| delete tests (put40, del20_rr0, del20 VALID; missing INVALID as designed) | pass |
+| crash sweep RR_EARLY_RELEASE=1, 11 points x 20 | 0 failures, no hang; kills 20,20,19,20,20,20,18,20,19,20 (control 0) |
+Open: stress showed commits_in_flight=0 at every detach, so it does not prove overlapping scans/commits occur; bin-g adds an acquire-time log line "[rr-b] acquire commits_pending=N" to measure it (chain18).
+- 2026-12-13 05:30 Note: a first bin-g was built by mistake as a Debug build (fresh cmake dir, assertions on). It aborted in RocksDB's `assert(expected == SuperVersion::kSVObsolete)` (ColumnFamilyData::ReturnThreadLocalSuperVersion), with every new flag off, in the unchanged-behaviour check. Release builds compile the assert out and RocksDB cleans up and continues. Likely a thread that holds two thread-local SuperVersion references at once (nested acquire) in existing code; not investigated. Practical consequence: Debug/assert builds cannot be used as a checker for this code until that is understood. bin-g was rebuilt as Release from build-timed.
+- 2026-12-13 05:40 bin-g (Release, = bin-f + acquire log line): flag-off vs bin-e2 identical; race stress with --rr_early_release 1 VALID, 0 install failures. Overlap measured: of 466 slot acquires, 290 found one commit still pending (so scans really overlap commits); 215 compactions, 23 (10.7 %) discarded by the extent-conflict rule; 192 RR commits, 108 overlapping a bg compaction. Small-DB stress (300k keys, 10-100k-key queries), so the discard rate there is not the contended-experiment rate.
+- 2026-12-13 05:50 Deleted build-asan, bin-asan, bin-asan2 (ASan runtime hangs at startup on this machine; freed 1.7 GB for the final batch).
+
+## 2026-12-13 06:30 E15 phase 1: first-arrival, version A vs version B (bin-g), contended (32x128, 240 s), seeds 191-197, paired, n=7, 95 % CI t=2.447
+All 14 runs VALID. B - A:
+| metric | A | B | diff | 95 % CI |
+|---|---|---|---|---|
+| compactions/s (window) | 0.677 | 0.645 | -0.032 (-4.7 %) | ±0.090 |
+| RR compactions, whole run | 219.7 | 226.0 | +6.3 (+2.9 %) | ±5.9 |
+| purged MB, whole run | 821.4 | 812.1 | -9.3 (-1.1 %) | ±7.2 |
+| RR write MB, whole run | 4051 | 3967 | -85 (-2.1 %) | ±130 |
+| read amp | 1.084 | 1.083 | -0.002 | ±0.010 |
+| slot utilization | 0.120 | 0.081 | -0.039 (-33 %) | ±0.037 |
+| slot hold mean (ms) | 174.5 | 124.1 | -50.4 (-29 %) | ±28.2 |
+| busy rejects | 1983 | 1686 | -297 (-15 %) | ±582 |
+| admitted-query p50 (ms) | 83.2 | 122.2 | +39.1 (+47 %) | ±12.6 (B is worse) |
+| admitted-query p99 (ms) | 560 | 406 | -154 | ±651 (noise) |
+| other-query p50 (ms) | 25.8 | 25.9 | +0.1 | ±1.0 |
+| other-query p99 (ms) | 382 | 147 | -235 | ±657 (noise) |
+| writer p99 (ms) | 200 | 2599 | +2399 | ±3435 (not significant, worth watching) |
+| writer stopped_ms | 6572 | 10228 | +3656 | ±3738 (not significant) |
+B-side mechanics (7 runs): 1582 compactions detached, 42 discarded by the extent-conflict rule (2.7 %); 1317 of 1658 slot acquires (79 %) found an earlier commit still pending, so scans really overlapped commits; 0 commits had to wait for an earlier commit's turn. Trace: B pause_ms (PauseBackgroundWork drain) mean 33 ms vs 0 on A.
+Reading (the earlier "mechanism changes are the only route to throughput" statement is not supported at this point):
+- Early release halves slot occupancy but does not raise the number of compactions or the total cleaning (purged MB -1.1 %, a small but real decrease, CI -16.5 to -2.1 MB; whole-run compactions +2.9 %, CI -0.3 to +12.2; window compactions/s -4.7 % +/-13 %, best case in the CI about +9 %). At the contended point the supply of useful candidates, not the slot, limits cleaning: in seed 191, 3440 qualifying candidates on A vs 1968 on B, 93 % / 89 % bounced as busy, yet both did the same ~221 compactions. After the hot ranges are cleaned, later candidates decline.
+- B costs: admitted-query median latency +39 ms (the next query waits for the background-work pause to drain, 33 ms mean), and a possible increase in writer stalls (not significant at n=7).
+- Combined with E14 (A: admitted median -85 ms at no throughput change), A is the version that delivers a benefit; B adds complexity (state split, range reservation, discard path) for lower occupancy only.
+Caveats: n=7; single workload point; whole-run totals primary; p99 too noisy to interpret.

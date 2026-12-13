@@ -327,11 +327,59 @@ Status ArenaWrappedDBIter::Reset(uint64_t& total_keys_read, bool& did_run_RR) {
     DBImpl* db = db_impl_;
     ColumnFamilyData* cfd = cfd_;
     g_rr_tails_inflight.fetch_add(1, std::memory_order_acq_rel);
-    std::thread([db, cfd, cleared, err, did, keys_read, cell]() {
-      const auto ms = [db]() {
-        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - db->rr_hold_start_).count();
+    const bool early = range_reduce::AdmissionConfig::Global().rr_early_release;
+    const auto t0 = db_impl_->rr_hold_start_;
+    std::thread([db, cfd, cleared, err, did, keys_read, cell, early, t0]() {
+      const auto ms = [t0]() {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
       };
       RRTrace tr = cell->trace;
+      if (early) {
+        // Version B: finish the scan-side work (partial flushes) with the slot held, move the per-compaction state
+        // into a private struct, release the slot, then commit in slot-acquire order using only that struct.
+        DBImpl::RRCommitState st;
+        const bool have = db->rr_read_options_.enable_range_query_compaction;
+        if (have) {
+          if (err) db->range_reduce_seen_error_.store(true, std::memory_order_relaxed);
+          db->rq_done.store(true);
+          db->WaitForRRPartialFlushes();
+          tr.flushwait_ms = ms();
+        }
+        const uint64_t ticket = db->DetachRRCommitState(&st);
+        db->was_decision_true = false;
+        db->rq_done.store(false);
+        db->rr_read_options_ = cleared;
+        tr.hold_ms = ms();  // slot hold: acquire to release, the commit is not part of it
+        if (did) range_reduce::AdmissionHistory::Global().RecordHoldMs(tr.hold_ms);
+        db->ReleaseRRSlot();
+        db->RRWaitCommitTurn(ticket);
+        if (have) db->CommitRRState(cfd, st);
+        db->RRFinishCommitTurn();
+        db->RRDropPendingOutputs(st.pending_output);
+        // Background work stays paused until the commit is done: the output's key range is not protected by the input
+        // files' being_compacted marks, so a background compaction could otherwise write into it.
+        db->ContinueBackgroundWork();
+        tr.resume_ms = ms();
+        tr.commit_ms = ms();  // from acquire, so it includes the time after the release
+        tr.tp_finish_ms = st.tp_finish_ms;
+        tr.tp_sync_ms = st.tp_sync_ms;
+        tr.tp_props_ms = st.tp_props_ms;
+        tr.tp_manifest_ms = st.tp_manifest_ms;
+        tr.tp_install_ms = st.tp_install_ms;
+        if (did) {
+          tr.valid = true;
+          tr.keys_read = keys_read;
+          tr.write_bytes = st.last_write_bytes;
+          tr.in_bytes = st.last_in_bytes;
+          tr.in_entries = st.last_in_entries;
+          tr.in_unknown = st.last_in_unknown;
+          tr.out_entries = st.last_out_entries;
+        }
+        cell->trace = tr;
+        cell->ready.store(true, std::memory_order_release);
+        g_rr_tails_inflight.fetch_sub(1, std::memory_order_acq_rel);
+        return;
+      }
       if (db->rr_read_options_.enable_range_query_compaction) {
         if (err) db->range_reduce_seen_error_.store(true, std::memory_order_relaxed);
         db->rq_done.store(true);
@@ -558,8 +606,17 @@ Status ArenaWrappedDBIter::Refresh(const std::string& start_key,
   if (!db_impl_->AcquireRRSlot()) {  // counts the attempt and the busy reject
     return plain_scan();
   }
+  if (range_reduce::AdmissionConfig::Global().rr_early_release &&
+      db_impl_->RRRangeOverlapsInflight(start_key, end_key)) {
+    // An earlier compaction that has released the slot is still committing in this key range.
+    db_impl_->rr_busy_rejects_++;
+    db_impl_->ReleaseRRSlot();
+    return plain_scan();
+  }
   holds_rr_slot_ = true;
   db_impl_->rr_read_options_ = read_options_;
+  // Version B: keep this compaction's output file numbers out of obsolete-file scans until its commit is done.
+  if (range_reduce::AdmissionConfig::Global().rr_early_release) db_impl_->RRCapturePendingOutputs();
 
   auto pause_status = db_impl_->PauseBackgroundWork();
   last_rr_trace_.pause_ms = std::chrono::duration<double, std::milli>(
@@ -576,6 +633,7 @@ Status ArenaWrappedDBIter::Refresh(const std::string& start_key,
   }
   if (!proceed) {
     ResumeBackgroundWork();
+    db_impl_->RRDropPendingOutputs(db_impl_->rr_pending_output_);
     holds_rr_slot_ = false;
     db_impl_->rr_declines_++;
     db_impl_->ReleaseRRSlot();
