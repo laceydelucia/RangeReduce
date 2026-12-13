@@ -1,0 +1,15 @@
+uni 111 first benefit m30 m50 m10
+uni 112 m10 m50 benefit first m30
+uni 113 benefit first m30 m10 m50
+uni 114 first m50 m30 m10 benefit
+uni 115 m50 m30 m10 benefit first
+light 111 m10 first m50 m30
+light 112 m10 m50 first m30
+light 113 first m50 m10 m30
+light 114 m50 m10 m30 first
+light 115 first m10 m50 m30
+skew 111 m50 first m30 benefit m10
+skew 112 first m50 m30 benefit m10
+skew 113 m50 m30 first benefit m10
+skew 114 benefit first m50 m30 m10
+skew 115 m30 m50 m10 benefit first

@@ -1,0 +1,479 @@
+//  Copyright (c) 2011-present, Facebook, Inc.  All rights reserved.
+//  This source code is licensed under both the GPLv2 (found in the
+//  COPYING file in the root directory) and Apache 2.0 License
+//  (found in the LICENSE.Apache file in the root directory).
+//
+// Copyright (c) 2011 The LevelDB Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file. See the AUTHORS file for names of contributors.
+
+#include "db/arena_wrapped_db_iter.h"
+
+#include <chrono>
+
+#include "admission_estimator.h"
+#include "admission_policy.h"
+
+#include "logging/logging.h"
+#include "memory/arena.h"
+#include "rocksdb/env.h"
+#include "rocksdb/iterator.h"
+#include "rocksdb/options.h"
+#include "table/internal_iterator.h"
+#include "table/iterator_wrapper.h"
+#include "util/user_comparator_wrapper.h"
+
+// #define TIMEBREAK
+
+namespace ROCKSDB_NAMESPACE {
+
+Status ArenaWrappedDBIter::GetProperty(std::string prop_name,
+                                       std::string* prop) {
+  if (prop_name == "rocksdb.iterator.super-version-number") {
+    // First try to pass the value returned from inner iterator.
+    if (!db_iter_->GetProperty(prop_name, prop).ok()) {
+      *prop = std::to_string(sv_number_);
+    }
+    return Status::OK();
+  }
+  return db_iter_->GetProperty(prop_name, prop);
+}
+
+void ArenaWrappedDBIter::Init(
+    Env* env, const ReadOptions& read_options, const ImmutableOptions& ioptions,
+    const MutableCFOptions& mutable_cf_options, const Version* version,
+    const SequenceNumber& sequence, uint64_t max_sequential_skip_in_iteration,
+    uint64_t version_number, ReadCallback* read_callback, DBImpl* db_impl,
+    ColumnFamilyData* cfd, bool expose_blob_index, bool allow_refresh) {
+  auto mem = arena_.AllocateAligned(sizeof(DBIter));
+  db_iter_ =
+      new (mem) DBIter(env, read_options, ioptions, mutable_cf_options,
+                       ioptions.user_comparator, /* iter */ nullptr, version,
+                       sequence, true, max_sequential_skip_in_iteration,
+                       read_callback, db_impl, cfd, expose_blob_index);
+  sv_number_ = version_number;
+  read_options_ = read_options;
+  built_rr_ = read_options.enable_range_query_compaction;
+  allow_refresh_ = allow_refresh;
+  memtable_range_tombstone_iter_ = nullptr;
+
+  if (!CheckFSFeatureSupport(env->GetFileSystem().get(),
+                             FSSupportedOps::kAsyncIO)) {
+    read_options_.async_io = false;
+  }
+}
+
+long long ArenaWrappedDBIter::GuessTheNumberOfKeysBWStartAndEnd(
+    const std::string& given_start_key, const std::string& given_end_key,
+    int level, FileMetaData* file_meta, Slice& useful_min_key,
+    Slice& useful_max_key) {
+  return db_impl_->GetRoughOverlappingEntries(given_start_key, given_end_key,
+                                              level, file_meta, cfd_,
+                                              useful_min_key, useful_max_key);
+}
+
+bool ArenaWrappedDBIter::CanPerformRangeQueryCompaction(
+    uint64_t& entries_count, long long min_entries_shld_be_read_per_lvl) {
+  auto storage_info = cfd_->current()->storage_info();
+  last_rr_trace_ = RRTrace{};
+  const auto est_t0 = std::chrono::steady_clock::now();
+
+  // B6: side-effect-free per-level overlap estimate (src/admission_estimator.*).
+  // Only the partial-file callback reads shared state (rr_read_options_, table
+  // cache), exactly as before.
+  range_reduce::EstimateOptions est_opts;
+  est_opts.min_entries_per_level = min_entries_shld_be_read_per_lvl;
+  est_opts.seq = db_impl_->GetLatestSequenceNumber();
+  est_opts.partial_fn = [this](int lvl, FileMetaData* fm, const Slice& start,
+                               const Slice& end) -> long long {
+    Slice useful_min_key = "";
+    Slice useful_max_key = "";
+    return GuessTheNumberOfKeysBWStartAndEnd(start.ToString(), end.ToString(),
+                                             lvl, fm, useful_min_key,
+                                             useful_max_key);
+  };
+  range_reduce::OverlapEstimate est = range_reduce::EstimateOverlap(
+      storage_info, cfd_->internal_comparator(),
+      Slice(read_options_.range_start_key), Slice(read_options_.range_end_key),
+      est_opts);
+  last_rr_trace_.est_us = std::chrono::duration<double, std::micro>(
+                              std::chrono::steady_clock::now() - est_t0)
+                              .count();
+  if (!est.valid) {
+    return false;
+  }
+  last_rr_trace_.levels_qualifying = est.levels_qualifying;
+  last_rr_trace_.pred_entries = est.total_entries_in_range;
+  last_rr_trace_.pred_max_level_entries = est.max_level_entries_in_range;
+  last_rr_trace_.pred_bytes = est.total_bytes_in_range;
+  last_rr_trace_.pred_boundary_bytes = est.total_boundary_bytes;
+  last_rr_trace_.pred_hold_ms = range_reduce::AdmissionHistory::Global().HoldMs();
+
+  int num_levels_are_overlapping = est.levels_qualifying;
+  std::vector<float> decision_matrix_meta_data;
+  std::vector<int> succinct_kv_lvls;
+  for (const auto& lo : est.levels) {
+    entries_count += lo.entries_in_range;
+    decision_matrix_meta_data.push_back(lo.entries_in_range);
+    if (db_impl_->immutable_db_options().succinct_kv_trigger) {
+      if (lo.compaction_score_level >= 1 &&
+          lo.entries_in_range > (2 * min_entries_shld_be_read_per_lvl)) {
+        succinct_kv_lvls.push_back(lo.level);
+      }
+    }
+  }
+
+  if (num_levels_are_overlapping <= 1) {
+    DecisionCell best_decision_cell;
+    db_impl_->decision_cell_ = best_decision_cell;
+    return false;
+  }
+
+  // B7: optional admission policy (--adm_mode). Off by default; with the gate
+  // alone every query that wins the slot proceeds to the selector below.
+  {
+    const auto& adm_cfg = range_reduce::AdmissionConfig::Global();
+    if (adm_cfg.mode != range_reduce::AdmissionMode::kOff) {
+      static const std::unique_ptr<range_reduce::AdmissionPolicy> policy =
+          range_reduce::AdmissionPolicy::Create(adm_cfg);
+      range_reduce::AdmissionContext adm_ctx;
+      // Latest 100 ms sample with its age; the policy rejects a stale or
+      // missing one (workload-aware only).
+      if (db_impl_->rr_sampler_) {
+        adm_ctx.pressure = db_impl_->rr_sampler_->Latest();
+      }
+      adm_ctx.history = &range_reduce::AdmissionHistory::Global();
+      auto decision = policy->Accept(est, adm_ctx);
+      last_rr_trace_.score = decision.score;
+      last_rr_trace_.threshold = decision.threshold;
+      if (!decision.accept) {
+        db_impl_->rr_reject_reason_[static_cast<int>(decision.reason) & 15]++;
+        ROCKS_LOG_INFO(db_impl_->immutable_db_options().info_log,
+                       "[Admission] reject mode=%s reason=%s score=%.3f "
+                       "threshold=%.3f",
+                       range_reduce::AdmissionModeString(policy->mode()),
+                       decision.ReasonString(), decision.score,
+                       decision.threshold);
+        db_impl_->decision_cell_ = DecisionCell{};
+        return false;
+      }
+    }
+  }
+
+  ROCKS_LOG_INFO(db_impl_->immutable_db_options().info_log,
+                 "Decision Matrix Meta:");
+  for (size_t i = 0; i < decision_matrix_meta_data.size(); i++) {
+    ROCKS_LOG_INFO(db_impl_->immutable_db_options().info_log,
+                   "Level: %zu --> Total in-range entries: %" PRIu64, i + 1,
+                   static_cast<uint64_t>(decision_matrix_meta_data[i]));
+  }
+
+  if (db_impl_->immutable_db_options().succinct_kv_trigger) {
+    // find the consecutive levels to compact
+    // and set DecisionCell to with start_level_
+    // and end_level_
+    if (succinct_kv_lvls.size() <= 1) {
+      db_impl_->decision_cell_ = DecisionCell{};
+      return false;
+    }
+
+    int last = succinct_kv_lvls.back();
+    int first = last;
+
+    for (int i = static_cast<int>(succinct_kv_lvls.size()) - 2; i >= 0; --i) {
+      if (succinct_kv_lvls[i] == first - 1) {
+        first = succinct_kv_lvls[i];
+      } else {
+        if (last > first) {
+          DecisionCell dc;
+          dc.start_level_ = first;
+          dc.end_level_ = last;
+          db_impl_->decision_cell_ = dc;
+          db_impl_->range_query_last_level_ = last;
+          ROCKS_LOG_INFO(db_impl_->immutable_db_options().info_log,
+                         "[Verbosity]: SuccinctKV Best decision cell: (%d, %d)",
+                         first, last);
+          return true;
+        }
+
+        last = first = succinct_kv_lvls[i];
+      }
+    }
+
+    if (last > first) {
+      DecisionCell dc;
+      dc.start_level_ = first;
+      dc.end_level_ = last;
+      db_impl_->decision_cell_ = dc;
+      db_impl_->range_query_last_level_ = last;
+      ROCKS_LOG_INFO(db_impl_->immutable_db_options().info_log,
+                     "[Verbosity]: SuccinctKV Best decision cell: (%d, %d)",
+                     first, last);
+      return true;
+    }
+
+    db_impl_->decision_cell_ = DecisionCell{};
+    return false;
+  }
+
+  std::vector<std::vector<DecisionCell>> decision_matrix(
+      decision_matrix_meta_data.size(),
+      std::vector<DecisionCell>(decision_matrix_meta_data.size()));
+
+  for (int i = 0; i < static_cast<int>(decision_matrix.size()); i++) {
+    for (int j = i; j < static_cast<int>(decision_matrix.size()); j++) {
+      if (i == j) {
+        decision_matrix[i][j] = DecisionCell(
+            i + 1, j + 1,
+            std::vector<float>(j - i + 1, read_options_.upper_threshold),
+            read_options_);
+      } else {
+        std::vector<float> overlapping_entries_ratio(j - i, 0.0f);
+
+        for (auto k = i; k < j; k++) {
+          overlapping_entries_ratio[k - i] =
+              decision_matrix_meta_data[k] / decision_matrix_meta_data[k + 1];
+        }
+        decision_matrix[i][j] = DecisionCell(
+            i + 1, j + 1, overlapping_entries_ratio, read_options_);
+      }
+    }
+  }
+
+  DecisionCell best_decision_cell;
+
+  for (size_t col = decision_matrix.size() - 1; col > 0; col--) {
+    for (size_t row = 0; row < col; row++) {
+      if (decision_matrix[row][col].GetDecision()) {
+        best_decision_cell = decision_matrix[row][col];
+        break;
+      }
+    }
+    if (best_decision_cell.GetStartLevel() != 0) {
+      db_impl_->decision_cell_ = best_decision_cell;
+      db_impl_->range_query_last_level_ = best_decision_cell.GetEndLevel();
+      ROCKS_LOG_INFO(db_impl_->immutable_db_options().info_log,
+                     "[Verbosity]: Best decision cell: (%d, %d)",
+                     best_decision_cell.GetStartLevel(),
+                     best_decision_cell.GetEndLevel());
+      break;
+    }
+  }
+
+  return best_decision_cell.GetStartLevel() != 0;
+}
+
+void ArenaWrappedDBIter::ResumeBackgroundWork() {
+  read_options_.enable_range_query_compaction = false;
+  read_options_.range_start_key.clear();
+  read_options_.range_end_key.clear();
+  db_impl_->rr_read_options_ = read_options_;
+  db_impl_->ContinueBackgroundWork();
+}
+
+Status ArenaWrappedDBIter::Reset(uint64_t& total_keys_read, bool& did_run_RR) {
+  total_keys_read = db_iter_->GetKeysReadCount();
+  did_run_RR = holds_rr_slot_ && db_impl_->was_decision_true;
+
+  if (!holds_rr_slot_) {
+    return Status::OK();
+  }
+
+  if (db_impl_->rr_read_options_.enable_range_query_compaction) {
+    if (!db_iter_->status().ok()) {
+      // The output is incomplete: keep the input files.
+      db_impl_->range_reduce_seen_error_.store(true,
+                                               std::memory_order_relaxed);
+    }
+    db_impl_->rq_done.store(true);
+    while (db_impl_->bg_partial_flush_scheduled_ > 0 ||
+           db_impl_->unscheduled_partial_flushes_ > 0 ||
+           db_impl_->bg_partial_flush_running_ > 0) {
+      db_impl_->range_queries_complete_cv_.Wait();
+    }
+    db_impl_->TakecareOfLeftoverPart(cfd_);
+  }
+  if (did_run_RR) {  // E4 trace; hold time feeds the policies' history
+    last_rr_trace_.valid = true;
+    last_rr_trace_.keys_read = total_keys_read;
+    last_rr_trace_.write_bytes = db_impl_->rr_last_write_bytes_;
+    last_rr_trace_.in_bytes = db_impl_->rr_last_in_bytes_;
+    last_rr_trace_.in_entries = db_impl_->rr_last_in_entries_;
+    last_rr_trace_.in_unknown = db_impl_->rr_last_in_unknown_;
+    last_rr_trace_.out_entries = db_impl_->rr_last_out_entries_;
+    last_rr_trace_.hold_ms = std::chrono::duration<double, std::milli>(
+                                 std::chrono::steady_clock::now() -
+                                 db_impl_->rr_hold_start_)
+                                 .count();
+    range_reduce::AdmissionHistory::Global().RecordHoldMs(
+        last_rr_trace_.hold_ms);
+  }
+
+  db_impl_->range_reduce_seen_error_.store(false, std::memory_order_relaxed);
+  db_impl_->was_decision_true = false;
+  db_impl_->rq_done.store(false);
+  ResumeBackgroundWork();
+  holds_rr_slot_ = false;
+  db_impl_->ReleaseRRSlot();
+  return Status::OK();
+}
+
+Status ArenaWrappedDBIter::Refresh() {
+  if (cfd_ == nullptr || db_impl_ == nullptr || !allow_refresh_) {
+    return Status::NotSupported("Creating renew iterator is not allowed.");
+  }
+  assert(db_iter_ != nullptr);
+  // TODO(yiwu): For last_seq_same_as_publish_seq_==false, this is not the
+  // correct behavior. Will be corrected automatically when we take a snapshot
+  // here for the case of WritePreparedTxnDB.
+  uint64_t cur_sv_number = cfd_->GetSuperVersionNumber();
+  TEST_SYNC_POINT("ArenaWrappedDBIter::Refresh:1");
+  TEST_SYNC_POINT("ArenaWrappedDBIter::Refresh:2");
+  auto reinit_internal_iter = [&]() {
+    Env* env = db_iter_->env();
+    db_iter_->~DBIter();
+    arena_.~Arena();
+    new (&arena_) Arena();
+
+    SuperVersion* sv = cfd_->GetReferencedSuperVersion(db_impl_);
+    SequenceNumber latest_seq = db_impl_->GetLatestSequenceNumber();
+    if (read_callback_) {
+      read_callback_->Refresh(latest_seq);
+    }
+    Init(env, read_options_, *(cfd_->ioptions()), sv->mutable_cf_options,
+         sv->current, latest_seq,
+         sv->mutable_cf_options.max_sequential_skip_in_iterations,
+         cur_sv_number, read_callback_, db_impl_, cfd_, expose_blob_index_,
+         allow_refresh_);
+
+    InternalIterator* internal_iter = db_impl_->NewInternalIterator(
+        read_options_, cfd_, sv, &arena_, latest_seq,
+        /* allow_unprepared_value */ true, /* db_iter */ this);
+    internal_iter->is_rq_running = true;
+    internal_iter->keys_read.store(0);
+    SetIterUnderDBIter(internal_iter);
+  };
+  while (true) {
+    // The LevelIterators copy the RangeReduce flag when built, so rebuild when
+    // it changed; otherwise an ordinary scan could run the compaction paths.
+    if (sv_number_ != cur_sv_number ||
+        built_rr_ != read_options_.enable_range_query_compaction) {
+      reinit_internal_iter();
+      break;
+    } else {
+      db_iter_->ResetKeysRead();
+      db_iter_->ResetDbImpl(db_impl_);
+      db_iter_->ResetReadOptions(read_options_);
+      SequenceNumber latest_seq = db_impl_->GetLatestSequenceNumber();
+      // Refresh range-tombstones in MemTable
+      if (!read_options_.ignore_range_deletions) {
+        SuperVersion* sv = cfd_->GetThreadLocalSuperVersion(db_impl_);
+        TEST_SYNC_POINT_CALLBACK("ArenaWrappedDBIter::Refresh:SV", nullptr);
+        auto t = sv->mem->NewRangeTombstoneIterator(
+            read_options_, latest_seq, false /* immutable_memtable */);
+        if (!t || t->empty()) {
+          // If memtable_range_tombstone_iter_ points to a non-empty tombstone
+          // iterator, then it means sv->mem is not the memtable that
+          // memtable_range_tombstone_iter_ points to, so SV must have changed
+          // after the sv_number_ != cur_sv_number check above. We will fall
+          // back to re-init the InternalIterator, and the tombstone iterator
+          // will be freed during db_iter destruction there.
+          if (memtable_range_tombstone_iter_) {
+            assert(!*memtable_range_tombstone_iter_ ||
+                   sv_number_ != cfd_->GetSuperVersionNumber());
+          }
+          delete t;
+        } else {  // current mutable memtable has range tombstones
+          if (!memtable_range_tombstone_iter_) {
+            delete t;
+            db_impl_->ReturnAndCleanupSuperVersion(cfd_, sv);
+            // The memtable under DBIter did not have range tombstone before
+            // refresh.
+            reinit_internal_iter();
+            break;
+          } else {
+            delete *memtable_range_tombstone_iter_;
+            *memtable_range_tombstone_iter_ = new TruncatedRangeDelIterator(
+                std::unique_ptr<FragmentedRangeTombstoneIterator>(t),
+                &cfd_->internal_comparator(), nullptr, nullptr);
+          }
+        }
+        db_impl_->ReturnAndCleanupSuperVersion(cfd_, sv);
+      }
+      // Refresh latest sequence number
+      db_iter_->set_sequence(latest_seq);
+      db_iter_->set_valid(false);
+      // Check again if the latest super version number is changed
+      uint64_t latest_sv_number = cfd_->GetSuperVersionNumber();
+      if (latest_sv_number != cur_sv_number) {
+        // If the super version number is changed after refreshing,
+        // fallback to Re-Init the InternalIterator
+        cur_sv_number = latest_sv_number;
+        continue;
+      }
+      break;
+    }
+  }
+
+  return Status::OK();
+}
+
+Status ArenaWrappedDBIter::Refresh(const std::string& start_key,
+                                   const std::string& end_key,
+                                   uint64_t& entries_count, bool rqdc_enabled,
+                                   long long min_entries_shld_be_read_per_lvl) {
+  // An ordinary scan (RangeReduce off, or slot lost) must not touch shared
+  // RangeReduce state or pause background work. Its own options may still
+  // carry enable_range_query_compaction from construction, which would make
+  // its LevelIterators run the compaction paths, so clear them locally.
+  last_rr_trace_.valid = false;
+  if (!rqdc_enabled || !db_impl_->AcquireRRSlot()) {
+    read_options_.enable_range_query_compaction = false;
+    read_options_.range_start_key.clear();
+    read_options_.range_end_key.clear();
+    return Refresh();
+  }
+  holds_rr_slot_ = true;
+
+  read_options_.enable_range_query_compaction = rqdc_enabled;
+  read_options_.range_start_key = start_key;
+  read_options_.range_end_key = end_key;
+  // read_options_.seq = db_impl_->GetLatestSequenceNumber();
+  db_impl_->rr_read_options_ = read_options_;
+
+  auto pause_status = db_impl_->PauseBackgroundWork();
+  if (!pause_status.ok() ||
+      !CanPerformRangeQueryCompaction(entries_count,
+                                      min_entries_shld_be_read_per_lvl)) {
+    ResumeBackgroundWork();
+    holds_rr_slot_ = false;
+    db_impl_->rr_declines_++;
+    db_impl_->ReleaseRRSlot();
+  } else {
+    db_impl_->was_decision_true = true;
+    db_impl_->rr_compactions_++;
+    db_impl_->added_last_table = false;
+  }
+
+  return Refresh();
+}
+
+ArenaWrappedDBIter* NewArenaWrappedDbIterator(
+    Env* env, const ReadOptions& read_options, const ImmutableOptions& ioptions,
+    const MutableCFOptions& mutable_cf_options, const Version* version,
+    const SequenceNumber& sequence, uint64_t max_sequential_skip_in_iterations,
+    uint64_t version_number, ReadCallback* read_callback, DBImpl* db_impl,
+    ColumnFamilyData* cfd, bool expose_blob_index, bool allow_refresh) {
+  ArenaWrappedDBIter* iter = new ArenaWrappedDBIter();
+  iter->Init(env, read_options, ioptions, mutable_cf_options, version, sequence,
+             max_sequential_skip_in_iterations, version_number, read_callback,
+             db_impl, cfd, expose_blob_index, allow_refresh);
+
+  if (db_impl != nullptr && cfd != nullptr && allow_refresh) {
+    iter->StoreRefreshInfo(db_impl, cfd, read_callback, expose_blob_index);
+  }
+
+  return iter;
+}
+
+}  // namespace ROCKSDB_NAMESPACE

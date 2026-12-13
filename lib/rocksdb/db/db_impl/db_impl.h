@@ -9,12 +9,15 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <deque>
 #include <functional>
 #include <limits>
 #include <list>
 #include <map>
+#include <mutex>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -66,6 +69,7 @@
 #include "util/repeatable_thread.h"
 #include "util/stop_watch.h"
 #include "util/thread_local.h"
+#include "pressure_sampler.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -499,6 +503,7 @@ class DBImpl : public DB {
                               int level);
   void TryCleaningUpRangeReduce(ColumnFamilyData* cfd, JobContext *job_context);
   void SchedulePartialFileFlush();
+  void WaitForRRPartialFlushes();
   static void UnschedulePartialFlushCallback(void* arg);
   Status FlushPartialFile(ColumnFamilyData* cfd,
                           const MutableCFOptions& mutable_cf_options,
@@ -520,7 +525,8 @@ class DBImpl : public DB {
                                        int level, FileMetaData* file_meta,
                                        ColumnFamilyData* cfd,
                                        Slice& useful_min_key,
-                                       Slice& useful_max_key);
+                                       Slice& useful_max_key,
+                                       const ReadOptions* read_options = nullptr);
 
   std::string GetLevelsState() override;
   std::tuple<unsigned long long, std::string> GetTreeState() override;
@@ -549,9 +555,84 @@ class DBImpl : public DB {
   InstrumentedCondVar range_queries_complete_cv_;
   std::mutex range_reduce_outputs_mutex_;
 
-  ReadOptions read_options_;
+  // Options (incl. query range) of the slot holder. Only the holder writes
+  // it; other threads' iterators must never overwrite it mid-compaction.
+  ReadOptions rr_read_options_;
   int range_query_last_level_ = 0;
   std::atomic<bool> range_reduce_seen_error_ = false;
+  // Input files marked being_compacted by this query (slot holder only);
+  // unmarked if the query's compaction is discarded.
+  std::vector<FileMetaData*> rr_marked_files_;
+
+  // Single slot for query-driven compaction. The holder owns all RangeReduce
+  // state above, from Refresh() until the end of Reset().
+  std::atomic<bool> rr_slot_{false};
+  // Pressure sampler for workload-aware admission (null in other modes).
+  std::unique_ptr<range_reduce::PressureSampler> rr_sampler_;
+  bool rr_slot_blocking_ = false;  // true: wait for the slot (serialized mode)
+  std::mutex rr_slot_mutex_;
+  std::condition_variable rr_slot_cv_;
+  // Gate counters (monotonic) and the peak number of concurrent holders.
+  std::atomic<uint64_t> rr_attempts_{0}, rr_busy_rejects_{0}, rr_declines_{0},
+      rr_compactions_{0};
+  std::atomic<int> rr_active_{0}, rr_max_active_{0};
+  // B5: slot hold time (acquire to release) and policy rejects by reason
+  // (index = range_reduce::RejectReason).
+  std::atomic<uint64_t> rr_holds_{0}, rr_hold_ns_total_{0}, rr_hold_ns_max_{0};
+  std::atomic<uint64_t> rr_reject_reason_[16] = {};
+  std::chrono::steady_clock::time_point rr_hold_start_;  // holder only
+  uint64_t rr_last_write_bytes_ = 0;  // holder only: bytes installed (E4 trace)
+  // holder only, per installed compaction: input files removed from the tree
+  // and the entries written out. in - out = obsolete data purged.
+  uint64_t rr_last_in_bytes_ = 0, rr_last_in_entries_ = 0;
+  uint64_t rr_last_in_unknown_ = 0;  // inputs whose num_entries was not loaded
+  uint64_t rr_last_out_entries_ = 0;
+  // holder only: split of TakecareOfLeftoverPart (ms): output Finish() (index/filter blocks), Flush+Sync+Close, input
+  // properties reads, LogAndApply (manifest), InstallSuperVersion + score update
+  double rr_tp_finish_ms_ = 0, rr_tp_sync_ms_ = 0, rr_tp_props_ms_ = 0, rr_tp_manifest_ms_ = 0, rr_tp_install_ms_ = 0;
+  bool TryAcquireRRSlot() {
+    bool ok = !rr_slot_.load(std::memory_order_relaxed) &&
+              !rr_slot_.exchange(true, std::memory_order_acquire);
+    if (ok) {
+      rr_hold_start_ = std::chrono::steady_clock::now();
+      rr_last_write_bytes_ = 0;
+      rr_last_in_bytes_ = rr_last_in_entries_ = rr_last_in_unknown_ = 0;
+      rr_last_out_entries_ = 0;
+      int a = rr_active_.fetch_add(1) + 1;
+      int m = rr_max_active_.load();
+      while (a > m && !rr_max_active_.compare_exchange_weak(m, a)) {
+      }
+    }
+    return ok;
+  }
+  bool AcquireRRSlot() {
+    rr_attempts_++;
+    if (!rr_slot_blocking_) {
+      bool ok = TryAcquireRRSlot();
+      if (!ok) rr_busy_rejects_++;
+      return ok;
+    }
+    std::unique_lock<std::mutex> l(rr_slot_mutex_);
+    rr_slot_cv_.wait(l, [this] { return TryAcquireRRSlot(); });
+    return true;
+  }
+  void ReleaseRRSlot() {
+    const uint64_t held = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - rr_hold_start_)
+            .count());
+    rr_holds_++;
+    rr_hold_ns_total_ += held;
+    uint64_t mx = rr_hold_ns_max_.load();
+    while (held > mx && !rr_hold_ns_max_.compare_exchange_weak(mx, held)) {
+    }
+    rr_active_--;
+    {
+      std::lock_guard<std::mutex> l(rr_slot_mutex_);
+      rr_slot_.store(false, std::memory_order_release);
+    }
+    rr_slot_cv_.notify_one();
+  }
 
   virtual SequenceNumber GetLatestSequenceNumber() const override;
 

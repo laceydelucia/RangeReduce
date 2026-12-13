@@ -2,6 +2,7 @@
 
 #include "args.hxx"
 #include "db_env.h"
+#include "../src/admission_policy.h"
 
 int parse_arguments(int argc, char *argv[], std::unique_ptr<DBEnv> &env) {
   args::ArgumentParser parser("RocksDB_parser.", "");
@@ -138,6 +139,90 @@ int parse_arguments(int argc, char *argv[], std::unique_ptr<DBEnv> &env) {
   args::ValueFlag<float> larger_lvl_runs_count_cmd(
       group1, "Z", "Number of run in larger levels", {'Z', "z"});
 
+  // Admission policy (B7). Values land in AdmissionConfig::Global().
+  args::ValueFlag<std::string> adm_mode_cmd(
+      group1, "adm_mode",
+      "Admission policy: off|benefit|costbenefit|workload (or 0..3) [def: off]",
+      {"adm_mode"});
+  args::ValueFlag<int> adm_min_levels_cmd(
+      group1, "adm_min_levels",
+      "Min overlapping levels for any policy [def: 2]", {"adm_min_levels"});
+  args::ValueFlag<double> adm_benefit_min_cmd(
+      group1, "adm_benefit_min",
+      "benefit: min expected discarded entries [def: 0]", {"adm_benefit_min"});
+  args::ValueFlag<double> adm_prior_discard_cmd(
+      group1, "adm_prior_discard",
+      "Discard ratio used until history exists [def: 0]",
+      {"adm_prior_discard"});
+  args::ValueFlag<double> adm_rel_min_cmd(
+      group1, "adm_benefit_rel_min", "benefit: min predicted benefit / in-range entries [def: 0=off]", {"adm_benefit_rel_min"});
+  args::ValueFlag<int> adm_score_mode_cmd(
+      group1, "adm_score_mode", "benefit+topq ranking score: 0 benefit fraction, 1 mergeable entries per predicted hold ms, 2 mergeable entries [def: 0]", {"adm_score_mode"});
+  args::ValueFlag<double> adm_topq_cmd(
+      group1, "adm_benefit_topq", "benefit: admit the top q of recent candidates (online quantile) [def: 0=off]", {"adm_benefit_topq"});
+  args::ValueFlag<double> adm_adaptive_busy_cmd(
+      group1, "adm_adaptive_busy", "benefit+topq+score_mode: apply the top-q cutoff only while this fraction of the last 32 candidates found the slot busy; else admit all [def: 0=always apply]", {"adm_adaptive_busy"});
+  args::ValueFlag<double> adm_adaptive_rate_cmd(
+      group1, "adm_adaptive_rate", "benefit+topq+score_mode: apply the top-q cutoff only while qualifying candidates arrive at >= this many per second (4 s window); else admit all [def: 0=off]", {"adm_adaptive_rate"});
+  args::ValueFlag<double> adm_kq_cycle_cmd(
+      group1, "adm_kq_cycle_ms", "benefit+score_mode: admit the top q = min(1, 1/k) of recent candidates, k = qualifying arrival rate (4 s) x this fixed slot cycle in ms [def: 0=off]", {"adm_kq_cycle_ms"});
+  args::ValueFlag<int> rr_async_tail_cmd(
+      group1, "rr_async_tail", "RangeReduce version A: the query returns at scan end; a worker finishes the commit tail and releases the slot [def: 0]", {"rr_async_tail"});
+  args::ValueFlag<int> rr_parallel_sync_cmd(
+      group1, "rr_parallel_sync", "RangeReduce commit: sync+close the output files concurrently [def: 0]", {"rr_parallel_sync"});
+  args::ValueFlag<int> adm_max_inflight_cmd(
+      group1, "adm_max_inflight", "workload: reject if more than N other queries are executing [def: off]", {"adm_max_inflight"});
+  args::ValueFlag<double> adm_max_recent_lat_cmd(
+      group1, "adm_max_recent_lat_ms", "workload: reject if recent non-RR query latency EMA exceeds this [def: 0=off]", {"adm_max_recent_lat_ms"});
+  args::ValueFlag<int> adm_require_pressure_cmd(
+      group1, "adm_require_pressure", "workload: reject when no pressure sample exists [def: 1]", {"adm_require_pressure"});
+  args::ValueFlag<int> adm_range_learn_cmd(
+      group1, "adm_range_learn",
+      "benefit: per-key-range estimator learning from every query [def: 0]", {"adm_range_learn"});
+  args::ValueFlag<double> adm_prior_scan_cmd(
+      group1, "adm_prior_scan", "range_learn: per-range scan-ratio prior [def: 0.28]", {"adm_prior_scan"});
+  args::ValueFlag<double> adm_prior_scale_cmd(
+      group1, "adm_prior_scale", "range_learn: purge/scan ratio prior [def: 0.6]", {"adm_prior_scale"});
+  args::ValueFlag<double> adm_entry_bytes_cmd(
+      group1, "adm_entry_bytes",
+      "costbenefit: entry size E in bytes (0: from estimate) [def: 0]",
+      {"adm_entry_bytes"});
+  args::ValueFlag<double> adm_future_queries_cmd(
+      group1, "adm_future_queries", "costbenefit: F [def: 1]",
+      {"adm_future_queries"});
+  args::ValueFlag<double> adm_discount_cmd(
+      group1, "adm_discount", "costbenefit: lifetime discount d [def: 1]",
+      {"adm_discount"});
+  args::ValueFlag<double> adm_write_weight_cmd(
+      group1, "adm_write_weight", "costbenefit: write weight w [def: 1]",
+      {"adm_write_weight"});
+  args::ValueFlag<double> adm_net_threshold_cmd(
+      group1, "adm_net_threshold", "costbenefit: admit when net > this [def: 0]",
+      {"adm_net_threshold"});
+  args::ValueFlag<double> adm_min_level_bytes_cmd(
+      group1, "adm_min_level_bytes",
+      "costbenefit: skip intervals with a level below this many bytes [def: 0]",
+      {"adm_min_level_bytes"});
+  args::ValueFlag<int> adm_max_l0_cmd(
+      group1, "adm_max_l0", "workload: reject at >= this many L0 files (0=off)",
+      {"adm_max_l0"});
+  args::ValueFlag<int> adm_max_imm_cmd(
+      group1, "adm_max_imm",
+      "workload: reject at >= this many immutable memtables (0=off)",
+      {"adm_max_imm"});
+  args::ValueFlag<long> adm_max_pending_cmd(
+      group1, "adm_max_pending_bytes",
+      "workload: reject at >= this many pending compaction bytes (0=off)",
+      {"adm_max_pending_bytes"});
+  args::ValueFlag<double> adm_max_age_cmd(
+      group1, "adm_max_sample_age_ms",
+      "workload: reject if pressure sample is older than this (0=off)",
+      {"adm_max_sample_age_ms"});
+  args::ValueFlag<double> adm_max_hold_cmd(
+      group1, "adm_max_hold_ms",
+      "workload: reject if predicted slot hold time exceeds this (0=off)",
+      {"adm_max_hold_ms"});
+
   try {
     parser.ParseCLI(argc, argv);
   } catch (args::Help &) {
@@ -236,6 +321,44 @@ int parse_arguments(int argc, char *argv[], std::unique_ptr<DBEnv> &env) {
   env->larger_lvl_runs_count = larger_lvl_runs_count_cmd
                                    ? args::get(larger_lvl_runs_count_cmd)
                                    : env->larger_lvl_runs_count;
+
+  // Admission policy (B7)
+  {
+    auto &adm = range_reduce::AdmissionConfig::Global();
+    if (adm_mode_cmd &&
+        !range_reduce::ParseAdmissionMode(args::get(adm_mode_cmd), &adm.mode)) {
+      std::cerr << "invalid --adm_mode: " << args::get(adm_mode_cmd) << std::endl;
+      return 1;
+    }
+    if (adm_min_levels_cmd) adm.min_overlapping_levels = args::get(adm_min_levels_cmd);
+    if (adm_benefit_min_cmd) adm.benefit_min_entries = args::get(adm_benefit_min_cmd);
+    if (adm_prior_discard_cmd) adm.prior_discard_ratio = args::get(adm_prior_discard_cmd);
+    if (adm_rel_min_cmd) adm.benefit_rel_min = args::get(adm_rel_min_cmd);
+    if (adm_score_mode_cmd) adm.score_mode = args::get(adm_score_mode_cmd);
+    if (adm_topq_cmd) adm.benefit_topq = args::get(adm_topq_cmd);
+    if (rr_async_tail_cmd) adm.rr_async_tail = args::get(rr_async_tail_cmd) != 0;
+    if (rr_parallel_sync_cmd) adm.rr_parallel_sync = args::get(rr_parallel_sync_cmd) != 0;
+    if (adm_kq_cycle_cmd) adm.kq_cycle_ms = args::get(adm_kq_cycle_cmd);
+    if (adm_adaptive_rate_cmd) adm.adaptive_rate = args::get(adm_adaptive_rate_cmd);
+    if (adm_adaptive_busy_cmd) adm.adaptive_busy = args::get(adm_adaptive_busy_cmd);
+    if (adm_max_inflight_cmd) adm.max_inflight_others = args::get(adm_max_inflight_cmd);
+    if (adm_max_recent_lat_cmd) adm.max_recent_lat_ms = args::get(adm_max_recent_lat_cmd);
+    if (adm_require_pressure_cmd) adm.require_pressure = args::get(adm_require_pressure_cmd) != 0;
+    if (adm_range_learn_cmd) adm.range_learn = args::get(adm_range_learn_cmd) != 0;
+    if (adm_prior_scan_cmd) adm.prior_scan_ratio = args::get(adm_prior_scan_cmd);
+    if (adm_prior_scale_cmd) adm.prior_scale = args::get(adm_prior_scale_cmd);
+    if (adm_entry_bytes_cmd) adm.entry_bytes = args::get(adm_entry_bytes_cmd);
+    if (adm_future_queries_cmd) adm.future_queries = args::get(adm_future_queries_cmd);
+    if (adm_discount_cmd) adm.lifetime_discount = args::get(adm_discount_cmd);
+    if (adm_write_weight_cmd) adm.write_weight = args::get(adm_write_weight_cmd);
+    if (adm_net_threshold_cmd) adm.net_threshold = args::get(adm_net_threshold_cmd);
+    if (adm_min_level_bytes_cmd) adm.min_level_bytes = args::get(adm_min_level_bytes_cmd);
+    if (adm_max_l0_cmd) adm.max_l0_files = args::get(adm_max_l0_cmd);
+    if (adm_max_imm_cmd) adm.max_immutable_memtables = args::get(adm_max_imm_cmd);
+    if (adm_max_pending_cmd) adm.max_pending_compaction_bytes = args::get(adm_max_pending_cmd);
+    if (adm_max_age_cmd) adm.max_sample_age_ms = args::get(adm_max_age_cmd);
+    if (adm_max_hold_cmd) adm.max_hold_ms = args::get(adm_max_hold_cmd);
+  }
 
   return 0;
 }

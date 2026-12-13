@@ -2,6 +2,7 @@
 // It would be quite similar to db_impl_compaction_flush.cc
 
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <sstream>
 
@@ -14,6 +15,8 @@
 #include "monitoring/thread_status_util.h"
 #include "options/options_helper.h"
 #include "table/sst_file_dumper.h"
+#include "db/rr_crash_point.h"
+#include "admission_policy.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -77,11 +80,11 @@ std::tuple<unsigned long long, std::string> DBImpl::GetTreeState() {
         auto max_file_size_for_l0_meta_pin_ =
             MaxFileSizeForL0MetaPin(*mutable_cf_options_);
         s = cfd->table_cache()->FindTable(
-            read_options_, file_options_, cfd->internal_comparator(),
+            rr_read_options_, file_options_, cfd->internal_comparator(),
             *file_meta, &(handle),
             mutable_cf_options_->block_protection_bytes_per_key,
             mutable_cf_options_->prefix_extractor,
-            read_options_.read_tier == kBlockCacheTier /* no_io */,
+            rr_read_options_.read_tier == kBlockCacheTier /* no_io */,
             file_read_hist, false, l, true, max_file_size_for_l0_meta_pin_,
             file_meta->temperature);
 
@@ -119,8 +122,12 @@ long long DBImpl::GetRoughOverlappingEntries(const std::string given_start_key,
                                              int level, FileMetaData* file_meta,
                                              ColumnFamilyData* cfd,
                                              Slice& useful_min_key,
-                                             Slice& useful_max_key) {
+                                             Slice& useful_max_key,
+                                             const ReadOptions* caller_ro) {
   using TypedHandle = TableCache::TypedHandle;
+  // The decision now runs before the slot is taken, so it must not read the
+  // slot holder's rr_read_options_ (rewritten while the holder runs).
+  const ReadOptions& rro = caller_ro ? *caller_ro : rr_read_options_;
   long long overlapping_count = 0;
 
   Status s;
@@ -134,10 +141,10 @@ long long DBImpl::GetRoughOverlappingEntries(const std::string given_start_key,
         MaxFileSizeForL0MetaPin(*mutable_cf_options_);
 
     s = cfd->table_cache()->FindTable(
-        read_options_, file_options_, cfd->internal_comparator(), *file_meta,
+        rro, file_options_, cfd->internal_comparator(), *file_meta,
         &(handle), mutable_cf_options_->block_protection_bytes_per_key,
         mutable_cf_options_->prefix_extractor,
-        read_options_.read_tier == kBlockCacheTier /* no_io */, file_read_hist,
+        rro.read_tier == kBlockCacheTier /* no_io */, file_read_hist,
         false, level, true, max_file_size_for_l0_meta_pin_,
         file_meta->temperature);
 
@@ -304,6 +311,7 @@ void DBImpl::GetRangeReduceTableForLevel(int level, ColumnFamilyData* cfd,
     LogFlush(immutable_db_options_.info_log);
     return;
   }
+  RR_CRASH_POINT("rr_after_create");
 
   int64_t temp_current_time = 0;
   auto get_time_status =
@@ -413,11 +421,19 @@ Status DBImpl::BackgroundPartialFlush(bool* made_progress,
   std::vector<SuperVersionContext>& superversion_contexts =
       job_context->superversion_contexts;
   while (!range_reduce_flush_queue_.empty()) {
+    RR_CRASH_POINT("rr_bg_flush_between_files");
     RangeReduceFlushRequest flush_req = range_reduce_flush_queue_.front();
     range_reduce_flush_queue_.pop_front();
     RQueryFileOverlap overlap_type = flush_req.overlap_type;
     FileMetaData* file_meta = flush_req.meta_data;
     int level = flush_req.level;
+
+    if (range_reduce_seen_error_.load(std::memory_order_relaxed)) {
+      for (const auto& iter : flush_req.cfd_to_max_mem_id_to_persist) {
+        iter.first->UnrefAndTryDelete();
+      }
+      continue;
+    }
 
     if (overlap_type == RQueryFileOverlap::kHeadOverlap &&
         level == range_query_last_level_ &&
@@ -466,7 +482,7 @@ Status DBImpl::BackgroundPartialFlush(bool* made_progress,
 
       Arena arena;
       auto file_iter = cfd->table_cache()->NewIterator(
-          read_options_, file_options_, cfd->internal_comparator(), *file_meta,
+          rr_read_options_, file_options_, cfd->internal_comparator(), *file_meta,
           /*range_del_agg=*/nullptr,
           cfd->GetLatestMutableCFOptions()->prefix_extractor, nullptr,
           cfd->internal_stats()->GetFileReadHist(0),
@@ -489,23 +505,26 @@ Status DBImpl::BackgroundPartialFlush(bool* made_progress,
                cfd->internal_comparator()
                        .user_comparator()
                        ->CompareWithoutTimestamp(
-                           read_options_.range_start_key,
+                           rr_read_options_.range_start_key,
                            ExtractUserKey(file_iter->key())) > 0;
              file_iter->Next()) {
           ParsedInternalKey parsed_key;
-          assert(ParseInternalKey(file_iter->key(), &parsed_key, true).ok());
+          // Not in assert(): NDEBUG would drop the parse.
+          ParseInternalKey(file_iter->key(), &parsed_key, true)
+              .PermitUncheckedError();
           const Slice& key = file_iter->key();
           const Slice& value = file_iter->value();
           tmp_memtable->Add(key, value);
+          RR_CRASH_POINT("rr_mid_build");
           new_file_meta->UpdateBoundaries(key, value, parsed_key.sequence,
                                           parsed_key.type);
         }
         if (file_iter->Valid()) {
-          file_iter->Seek(read_options_.range_end_key);
+          file_iter->Seek(rr_read_options_.range_end_key);
           while (file_iter->Valid() &&
                  cfd->user_comparator()->CompareWithoutTimestamp(
                      ExtractUserKey(file_iter->key()),
-                     read_options_.range_end_key) <= 0) {
+                     rr_read_options_.range_end_key) <= 0) {
             file_iter->Next();
           }
           if (file_iter->Valid()) {
@@ -516,6 +535,7 @@ Status DBImpl::BackgroundPartialFlush(bool* made_progress,
               const Slice& key = file_iter->key();
               const Slice& value = file_iter->value();
               tmp_memtable->Add(key, value);
+              RR_CRASH_POINT("rr_mid_build");
               new_file_meta->UpdateBoundaries(key, value, parsed_key.sequence,
                                               parsed_key.type);
             }
@@ -527,12 +547,12 @@ Status DBImpl::BackgroundPartialFlush(bool* made_progress,
             "Processing kHeadOverlap overlap for Level %d OldFileNo: %" PRIu64
             " New FileNo: #%" PRIu64 "\n",
             level, file_meta->fd.GetNumber(), new_file_meta->fd.GetNumber());
-        file_iter->Seek(read_options_.range_end_key);
+        file_iter->Seek(rr_read_options_.range_end_key);
         while (file_iter->Valid() &&
                cfd->internal_comparator()
                        .user_comparator()
                        ->CompareWithoutTimestamp(
-                           read_options_.range_end_key,
+                           rr_read_options_.range_end_key,
                            ExtractUserKey(file_iter->key())) >= 0) {
           file_iter->Next();
         }
@@ -555,10 +575,13 @@ Status DBImpl::BackgroundPartialFlush(bool* made_progress,
             new_file_meta = new_rroutput->new_file_meta_;
           }
           ParsedInternalKey parsed_key;
-          assert(ParseInternalKey(file_iter->key(), &parsed_key, true).ok());
+          // Not in assert(): NDEBUG would drop the parse.
+          ParseInternalKey(file_iter->key(), &parsed_key, true)
+              .PermitUncheckedError();
           const Slice& key = file_iter->key();
           const Slice& value = file_iter->value();
           tmp_memtable->Add(key, value);
+          RR_CRASH_POINT("rr_mid_build");
           new_file_meta->UpdateBoundaries(key, value, parsed_key.sequence,
                                           parsed_key.type);
         }
@@ -573,17 +596,27 @@ Status DBImpl::BackgroundPartialFlush(bool* made_progress,
                cfd->internal_comparator()
                        .user_comparator()
                        ->CompareWithoutTimestamp(
-                           read_options_.range_start_key,
+                           rr_read_options_.range_start_key,
                            ExtractUserKey(file_iter->key())) > 0;
              file_iter->Next()) {
           ParsedInternalKey parsed_key;
-          assert(ParseInternalKey(file_iter->key(), &parsed_key, true).ok());
+          // Not in assert(): NDEBUG would drop the parse.
+          ParseInternalKey(file_iter->key(), &parsed_key, true)
+              .PermitUncheckedError();
           const Slice& key = file_iter->key();
           const Slice& value = file_iter->value();
           tmp_memtable->Add(key, value);
+          RR_CRASH_POINT("rr_mid_build");
           new_file_meta->UpdateBoundaries(key, value, parsed_key.sequence,
                                           parsed_key.type);
         }
+      }
+      // A read error ends the copy loops like end of file does.
+      if (!file_iter->status().ok()) {
+        ROCKS_LOG_ERROR(immutable_db_options_.info_log,
+                        "RangeReduce partial flush failed to read: %s",
+                        file_iter->status().ToString().c_str());
+        range_reduce_seen_error_.store(true, std::memory_order_relaxed);
       }
       ROCKS_LOG_INFO(immutable_db_options_.info_log,
                      "Completed processing for Level %d OldFileNo: #%" PRIu64
@@ -666,6 +699,37 @@ void DBImpl::BGWorkPartialFlush(void* args) {
   IOSTATS_SET_THREAD_POOL_ID(fta.thread_pri_);
   static_cast_with_check<DBImpl>(fta.db_)->BackgroundCallPartialFlush(
       fta.thread_pri_);
+}
+
+// Waits until no partial flush is scheduled, unscheduled or running. The old code waited on the condition variable
+// without holding its mutex, and checked the counters outside any lock, so the signal of the last flush could be lost
+// between the check and the wait (observed 2026-12-13 with --rr_async_tail: the crash sweep point rr_bg_flush_between_files hung
+// with every flush thread idle). Now: the counters are read under mutex_, the wait holds the cv's own mutex and times out
+// after 5 ms, so a lost signal costs at most 5 ms. If it is still waiting after 3 s with flushes queued but none scheduled, it
+// logs the counters once and schedules them itself.
+void DBImpl::WaitForRRPartialFlushes() {
+  const uint64_t t0 = immutable_db_options_.clock->NowMicros();
+  bool reported = false;
+  for (;;) {
+    {
+      InstrumentedMutexLock l(&mutex_);
+      if (bg_partial_flush_scheduled_ <= 0 && unscheduled_partial_flushes_ <= 0 &&
+          bg_partial_flush_running_ <= 0) {
+        return;
+      }
+      if (!reported && immutable_db_options_.clock->NowMicros() - t0 > 3000000) {
+        reported = true;
+        fprintf(stderr,
+                "[rr] partial-flush wait stuck for 3 s: scheduled=%d unscheduled=%d running=%d queue=%zu\n",
+                bg_partial_flush_scheduled_, unscheduled_partial_flushes_,
+                bg_partial_flush_running_, range_reduce_flush_queue_.size());
+        if (unscheduled_partial_flushes_ > 0) SchedulePartialFileFlush();
+      }
+    }
+    range_queries_complete_mutex_.Lock();
+    range_queries_complete_cv_.TimedWait(immutable_db_options_.clock->NowMicros() + 5000);
+    range_queries_complete_mutex_.Unlock();
+  }
 }
 
 void DBImpl::SchedulePartialFileFlush() {
@@ -763,8 +827,21 @@ void DBImpl::TryCleaningUpRangeReduce(ColumnFamilyData* cfd,
 
 void DBImpl::TakecareOfLeftoverPart(ColumnFamilyData* cfd_) {
   std::lock_guard<std::mutex> lock(range_reduce_outputs_mutex_);
+  rr_tp_finish_ms_ = rr_tp_sync_ms_ = rr_tp_props_ms_ = rr_tp_manifest_ms_ = rr_tp_install_ms_ = 0;
+  using TpClock = std::chrono::steady_clock;
+  const auto tp_ms = [](TpClock::time_point a, TpClock::time_point b) {
+    return std::chrono::duration<double, std::milli>(b - a).count();
+  };
   JobContext job_context(next_job_id_.fetch_add(1), true);
   if (range_reduce_seen_error_.load(std::memory_order_relaxed)) {
+    // FindObsoleteFiles needs mutex_, which TryCleaningUpRangeReduce also
+    // releases around the purge.
+    InstrumentedMutexLock l(&mutex_);
+    for (FileMetaData* f : rr_marked_files_) {
+      f->being_compacted = false;
+    }
+    rr_marked_files_.clear();
+    cfd_->Ref();  // TryCleaningUpRangeReduce drops one reference
     TryCleaningUpRangeReduce(cfd_, &job_context);
     return;
   }
@@ -778,10 +855,23 @@ void DBImpl::TakecareOfLeftoverPart(ColumnFamilyData* cfd_) {
     std::stringstream new_files;
     uint64_t bytes_written = 0;
     uint64_t files_flushed = 0;
+    uint64_t out_entries = 0;
     auto sfm = static_cast<SstFileManagerImpl*>(
         initial_db_options_.sst_file_manager.get());
     assert(sfm != nullptr);
 
+    // Pass 1: finish and flush every output; the sync + close of each file runs inline (default) or, with
+    // --rr_parallel_sync 1, concurrently on one thread per file. Pass 2 (below) waits for them and installs.
+    // Either way every output is durable before the manifest edit that refers to it.
+    struct PendingOut {
+      int level;
+      std::shared_ptr<RangeReduceOutputs> out;
+      Status finish_s;
+      IOStatus io_s;
+      std::future<IOStatus> fut;
+    };
+    std::vector<PendingOut> pending;
+    const bool par_sync = range_reduce::AdmissionConfig::Global().rr_parallel_sync;
     for (const auto& pair : range_reduce_outputs_) {
       int level = pair.first;
       auto range_reduce_queue = range_reduce_outputs_[level];
@@ -789,19 +879,76 @@ void DBImpl::TakecareOfLeftoverPart(ColumnFamilyData* cfd_) {
         auto rr_output = range_reduce_queue.front();
         range_reduce_queue.pop();
         auto tmp_memtable = rr_output->builder_;
-        cfd = rr_output->cfd_;
         auto new_file_meta = rr_output->new_file_meta_;
         auto fswriteable_file = rr_output->writable_file_writer_;
-        auto file_meta = rr_output->old_file_meta_;
-        tmp_memtable->Finish();
+        if (tmp_memtable->NumEntries() == 0) {
+          // An empty file has no key bounds and cannot be recorded in the
+          // manifest; the obsolete-file scan removes it.
+          tmp_memtable->Abandon();
+          continue;
+        }
+        cfd = rr_output->cfd_;
+        RR_CRASH_POINT("rr_before_finish");
+        const auto tp0 = TpClock::now();
+        const Status finish_s = tmp_memtable->Finish();
+        rr_tp_finish_ms_ += tp_ms(tp0, TpClock::now());
+        RR_CRASH_POINT("rr_after_finish");
         new_file_meta->fd.file_size = tmp_memtable->FileSize();
         new_file_meta->tail_size = tmp_memtable->GetTailSize();
         new_file_meta->user_defined_timestamps_persisted =
             static_cast<bool>(tmp_memtable->GetTableProperties()
                                   .user_defined_timestamps_persisted);
-        fswriteable_file->Flush();
-        fswriteable_file->Sync(true);
+        const auto tp1 = TpClock::now();
+        IOStatus io_s = fswriteable_file->Flush();
+        PendingOut po;
+        po.level = level;
+        po.out = rr_output;
+        po.finish_s = finish_s;
+        if (io_s.ok() && par_sync) {
+          po.fut = std::async(std::launch::async, [fswriteable_file]() {
+            IOStatus r = fswriteable_file->Sync(true);
+            if (r.ok()) r = fswriteable_file->Close();
+            return r;
+          });
+        } else if (io_s.ok()) {
+          io_s = fswriteable_file->Sync(true);
+          RR_CRASH_POINT("rr_after_sync");
+          if (io_s.ok()) {
+            io_s = fswriteable_file->Close();
+          }
+        }
         fswriteable_file.reset();
+        rr_tp_sync_ms_ += tp_ms(tp1, TpClock::now());
+        po.io_s = io_s;
+        pending.push_back(std::move(po));
+      }
+    }
+    // Pass 2: wait for the syncs, then record the files in the edit.
+    const auto tpw = TpClock::now();
+    for (auto& pe : pending) {
+      if (pe.fut.valid()) {
+        pe.io_s = pe.fut.get();
+        RR_CRASH_POINT("rr_after_sync");
+      }
+    }
+    rr_tp_sync_ms_ += tp_ms(tpw, TpClock::now());
+    for (auto& pe : pending) {
+      {
+        int level = pe.level;
+        auto rr_output = pe.out;
+        auto tmp_memtable = rr_output->builder_;
+        auto new_file_meta = rr_output->new_file_meta_;
+        const Status& finish_s = pe.finish_s;
+        const IOStatus& io_s = pe.io_s;
+        if (!finish_s.ok() || !io_s.ok()) {
+          // Finish the other builders; nothing gets installed.
+          ROCKS_LOG_ERROR(immutable_db_options_.info_log,
+                          "RangeReduce output failed: %s / %s",
+                          finish_s.ToString().c_str(),
+                          io_s.ToString().c_str());
+          range_reduce_seen_error_.store(true, std::memory_order_relaxed);
+          continue;
+        }
         add_files_->AddFile(level, *new_file_meta);
 
         if (sfm && new_file_meta != nullptr &&
@@ -822,60 +969,115 @@ void DBImpl::TakecareOfLeftoverPart(ColumnFamilyData* cfd_) {
                 new_file_meta->fd.GetNumber(), add_s.ToString().c_str(),
                 new_file_meta->fd.GetFileSize());
             range_reduce_seen_error_.store(true, std::memory_order_relaxed);
-            break;
+            continue;  // finish the other builders
           }
         }
 
         new_files << "FNo. #" << new_file_meta->fd.GetNumber() << ":" << level
-                  << " ";
+                  << " [" << new_file_meta->smallest.user_key().ToString()
+                  << ".." << new_file_meta->largest.user_key().ToString()
+                  << " n=" << tmp_memtable->NumEntries() << "] ";
         bytes_written += new_file_meta->fd.GetFileSize();
+        // Same source as the inputs: the properties block written to the file.
+        out_entries += tmp_memtable->GetTableProperties().num_entries;
         files_flushed += 1;
       }
     }
 
+    // Gives up on this query's compaction without touching the tree; every
+    // builder is already finished or abandoned here. The built SST files are
+    // in no version, so a forced full scan removes them, and the input files
+    // marked in AddPartialFileFlushRequest become eligible again.
+    auto discard = [&]() {
+      for (FileMetaData* f : rr_marked_files_) {
+        f->being_compacted = false;
+      }
+      rr_marked_files_.clear();
+      range_reduce_outputs_.clear();
+      only_deletes_->Clear();
+      FindObsoleteFiles(&job_context, true /* force full scan */);
+      if (job_context.HaveSomethingToDelete()) {
+        mutex_.Unlock();
+        PurgeObsoleteFiles(job_context);
+        mutex_.Lock();
+      }
+      job_context.Clean();
+    };
+
     if (range_reduce_seen_error_.load(std::memory_order_relaxed) ||
-        cfd == nullptr) {
-      TryCleaningUpRangeReduce(cfd, &job_context);
+        cfd == nullptr) {  // cfd is null if the query produced no output
+      discard();
       return;
     }
 
+    // Deletes and adds go in one edit, so a failure leaves the old files.
+    add_files_->SetColumnFamily(cfd_->GetID());
+    for (const auto& deleted : only_deletes_->GetDeletedFiles()) {
+      add_files_->DeleteFile(deleted.first, deleted.second);
+    }
+    // Inputs, read before the edit can drop the last reference to them.
+    uint64_t in_bytes = 0, in_entries = 0, in_unknown = 0;
+    // Entry counts on both sides come from each file's properties block
+    // (outputs: the builder's properties, above). Not FileMetaData::num_entries,
+    // which is 0 for files not stat-loaded since the DB was opened. A table
+    // reader not in the table cache is opened (one small properties-block
+    // read, normally from the OS page cache, as the query just scanned the
+    // file). An input whose properties still can't be read counts as
+    // unknown, not as 0 entries.
+    const MutableCFOptions& mo = *cfd_->GetLatestMutableCFOptions();
+    const auto tp2 = TpClock::now();
+    for (const FileMetaData* f : rr_marked_files_) {
+      in_bytes += f->fd.GetFileSize();
+      std::shared_ptr<const TableProperties> tp;
+      Status ps = cfd_->table_cache()->GetTableProperties(
+          file_options_, rr_read_options_, cfd_->internal_comparator(), *f,
+          &tp, mo.block_protection_bytes_per_key, mo.prefix_extractor,
+          false /* no_io */);
+      if (ps.ok() && tp) {
+        in_entries += tp->num_entries;
+      } else {
+        in_unknown++;
+      }
+    }
+    rr_tp_props_ms_ = tp_ms(tp2, TpClock::now());
+    RR_CRASH_POINT("rr_before_logandapply");
+    const auto tp3 = TpClock::now();
     ss = versions_->LogAndApply(cfd_, *cfd_->GetLatestMutableCFOptions(),
-                                read_options_, only_deletes_, &mutex_,
+                                rr_read_options_, add_files_.get(), &mutex_,
                                 directories_.GetDbDir());
+    rr_tp_manifest_ms_ = tp_ms(tp3, TpClock::now());
     if (!ss.ok()) {
       ROCKS_LOG_ERROR(immutable_db_options_.info_log,
-                      "Failed to delete files for RangeReduce: %s",
+                      "Failed to install RangeReduce output: %s",
                       ss.ToString().c_str());
+      discard();
+      return;
     }
-    ROCKS_LOG_INFO(
-        immutable_db_options_.info_log,
-        "Applied log and cleaned up older files for ColumnFamily: %s",
-        cfd_->GetName().c_str());
-
-    ss = versions_->LogAndApply(cfd, *cfd->GetLatestMutableCFOptions(),
-                                read_options_, add_files_.get(), &mutex_,
-                                directories_.GetDbDir());
-    if (!ss.ok()) {
-      ROCKS_LOG_ERROR(immutable_db_options_.info_log,
-                      "Failed to apply log for new files in RangeReduce: %s",
-                      ss.ToString().c_str());
-    }
+    RR_CRASH_POINT("rr_after_logandapply");
     ROCKS_LOG_INFO(immutable_db_options_.info_log,
                    "Successfully applied log for newly generated files [%s]",
                    new_files.str().c_str());
-    assert(ss.ok());
 
     RecordTick(stats_, RANGEREDUCE_FILE_WRITE_BYTES, bytes_written);
     RecordTick(stats_, RANGEREDUCE_FILE_FLUSH_COUNT, files_flushed);
+    rr_last_write_bytes_ = bytes_written;
+    rr_last_in_bytes_ += in_bytes;  // += : reset when the slot is taken
+    rr_last_in_entries_ += in_entries;
+    rr_last_in_unknown_ += in_unknown;
+    rr_last_out_entries_ += out_entries;
 
+    const auto tp4 = TpClock::now();
     SuperVersionContext* superversion_context =
         &job_context.superversion_contexts.back();
     InstallSuperVersionAndScheduleWork(cfd_, superversion_context,
                                        *cfd_->GetLatestMutableCFOptions());
+    RR_CRASH_POINT("rr_after_install");
     cfd_->current()->storage_info()->ComputeCompactionScore(
         *cfd->ioptions(), *cfd_->GetLatestMutableCFOptions());
+    rr_tp_install_ms_ = tp_ms(tp4, TpClock::now());
     ROCKS_LOG_INFO(immutable_db_options_.info_log,
                    "Installed new SuperVersion and compaction score updated.");
+    rr_marked_files_.clear();  // deleted from the tree, nothing to unmark
     range_reduce_outputs_.clear();
     only_deletes_->Clear();
   }
@@ -906,7 +1108,7 @@ void DBImpl::ForegroundPartialFlush(ColumnFamilyData* cfd,
                           cfd->ioptions()->compaction_style);
   Arena arena;
   auto file_iter = cfd->table_cache()->NewIterator(
-      read_options_, file_options_, cfd->internal_comparator(), *file_meta,
+      rr_read_options_, file_options_, cfd->internal_comparator(), *file_meta,
       /*range_del_agg=*/nullptr,
       cfd->GetLatestMutableCFOptions()->prefix_extractor, nullptr,
       cfd->internal_stats()->GetFileReadHist(0),
@@ -921,15 +1123,25 @@ void DBImpl::ForegroundPartialFlush(ColumnFamilyData* cfd,
   for (;
        file_iter->Valid() &&
        cfd->internal_comparator().user_comparator()->CompareWithoutTimestamp(
-           read_options_.range_start_key, ExtractUserKey(file_iter->key())) > 0;
+           rr_read_options_.range_start_key, ExtractUserKey(file_iter->key())) > 0;
        file_iter->Next()) {
     ParsedInternalKey parsed_key;
-    assert(ParseInternalKey(file_iter->key(), &parsed_key, true).ok());
+    // Not in assert(): NDEBUG would drop the parse.
+    ParseInternalKey(file_iter->key(), &parsed_key, true)
+        .PermitUncheckedError();
     const Slice& key = file_iter->key();
     const Slice& value = file_iter->value();
     sstable->Add(key, value);
+    RR_CRASH_POINT("rr_mid_build");
     new_file_meta->UpdateBoundaries(key, value, parsed_key.sequence,
                                     parsed_key.type);
+  }
+  if (!file_iter->status().ok()) {
+    ROCKS_LOG_ERROR(immutable_db_options_.info_log,
+                    "RangeReduce partial flush failed to read: %s",
+                    file_iter->status().ToString().c_str());
+    range_reduce_seen_error_.store(true, std::memory_order_relaxed);
+    return;
   }
   ROCKS_LOG_INFO(immutable_db_options_.info_log,
                  "Foreground partial flush completed successfully for Level: "
@@ -951,6 +1163,7 @@ void DBImpl::AddPartialFileFlushRequest(RQueryFileOverlap overlap_type,
     file_meta->being_compacted = false;
     return;
   }
+  rr_marked_files_.push_back(file_meta);  // only files that stay marked
 
   ROCKS_LOG_INFO(immutable_db_options_.info_log,
                  "Adding partial flush request for Level: %d, Overlap Type: "
@@ -972,8 +1185,12 @@ void DBImpl::AddPartialFileFlushRequest(RQueryFileOverlap overlap_type,
   only_deletes_->DeleteFile(level, file_number);
 
   ROCKS_LOG_INFO(immutable_db_options_.info_log,
-                 "Marked FileNo. #%llu for deletion from Level %d.",
-                 static_cast<unsigned long long>(file_number), level);
+                 "Marked FileNo. #%llu for deletion from Level %d [%s..%s] "
+                 "overlap=%d.",
+                 static_cast<unsigned long long>(file_number), level,
+                 file_meta->smallest.user_key().ToString().c_str(),
+                 file_meta->largest.user_key().ToString().c_str(),
+                 static_cast<int>(overlap_type));
 
   // This below check cannot go up than this line
   if (overlap_type == RQueryFileOverlap::kCompleteOverlap) {

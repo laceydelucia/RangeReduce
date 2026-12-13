@@ -251,6 +251,14 @@ class DBIter final : public Iterator {
   // Internal implementation of FindNextUserEntry().
   bool FindNextUserEntryInternal(bool skipping_saved_key, const Slice* prefix);
   bool ParseKey(ParsedInternalKey* key);
+  void CarryEndKeyToRangeReduceOutput();
+  // Writes the tombstone iter_ is on (the newest visible entry for its user
+  // key) to the RangeReduce output when it comes from an input level and a
+  // level below the output may still hold the key. FindNextUserEntryInternal
+  // skips tombstones, so without this the deletion is lost with the inputs
+  // and an older value below end_level reappears.
+  void CarryTombstoneToRangeReduceOutput();
+  bool KeyMayExistBelowRangeReduceOutput(const Slice& user_key) const;
   bool MergeValuesNewToOld();
 
   // If prefix is not null, we need to set the iterator to invalid if no more

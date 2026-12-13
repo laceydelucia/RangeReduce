@@ -4,10 +4,12 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <sstream>
 #include <tuple>
 
 #include "config_options.h"
 #include "perf_counter.h"
+#include "rr_counters.h"
 #include "utils.h"
 
 std::string buffer_file = "workload.log";
@@ -322,6 +324,29 @@ int runWorkload(std::unique_ptr<DBEnv> &env) {
 #endif // TIMER
       break;
     }
+#ifdef PROFILE
+      // [EpochMarker] 'M' line in workload.txt (added by add_epoch_markers.py):
+      // dump the tree state and statistics at an epoch boundary, in the same
+      // format the plotting notebooks parse ("One Epoch done ... N operation").
+      // Not an operation: ith_op is not advanced. Ported from rr-fig11 for E0.
+    case 'M': {
+      (*buffer) << "=====================" << std::endl;
+      (*buffer) << "One Epoch done ... " << ith_op << " operation" << std::endl;
+      LogTreeState(db, buffer);
+      LogRocksDBStatistics(db, options, buffer);
+#ifdef TIMER
+      (*buffer) << "Inserts Execution Time: " << inserts_exec_time << std::endl;
+      (*buffer) << "Updates Execution Time: " << updates_exec_time << std::endl;
+      (*buffer) << "PointQuery Execution Time: " << pq_exec_time << std::endl;
+      (*buffer) << "PointDelete Execution Time: " << pdelete_exec_time
+                << std::endl;
+      (*buffer) << "RangeQuery Execution Time: " << rq_exec_time << std::endl;
+      (*buffer) << "RangeDelete Execution Time: " << rdelete_exec_time
+                << std::endl;
+#endif // TIMER
+      continue;
+    }
+#endif // PROFILE
     default:
       (*buffer) << "ERROR: Case match NOT found !!" << std::endl;
       break;
@@ -393,6 +418,13 @@ int runWorkload(std::unique_ptr<DBEnv> &env) {
 
   // delete iterator and close db
   delete it;
+  {
+    std::ostringstream cnt;
+    const bool slot_ok = PrintRRCounters(db, options, cnt);
+    std::cout << cnt.str();
+    (*buffer) << cnt.str();
+    if (!slot_ok) std::abort();  // single-slot invariant broken
+  }
   if (!s.ok())
     std::cerr << s.ToString() << std::endl;
   assert(s.ok());

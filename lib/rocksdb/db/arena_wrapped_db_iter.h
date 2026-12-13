@@ -37,6 +37,10 @@ class Version;
 class ArenaWrappedDBIter : public Iterator {
  public:
   ~ArenaWrappedDBIter() override {
+    if (holds_rr_slot_) {  // destroyed mid-query: do not leak the slot
+      ResumeBackgroundWork();
+      db_impl_->ReleaseRRSlot();
+    }
     if (db_iter_ != nullptr) {
       db_iter_->~DBIter();
     } else {
@@ -79,13 +83,38 @@ class ArenaWrappedDBIter : public Iterator {
   bool IsBlob() const { return db_iter_->IsBlob(); }
 
   // Algorithm to decide if range query compaction can be performed
+  // Reads only `version` and this iterator's own state; the result is left in
+  // local_cell_ / local_last_level_ and published to the DBImpl by the caller
+  // once it holds the slot. Runs before the slot is taken.
   bool CanPerformRangeQueryCompaction(
-      uint64_t& entries_count, long long min_entries_shld_be_read_per_lvl);
+      const Version* version, uint64_t& entries_count,
+      long long min_entries_shld_be_read_per_lvl);
   long long GuessTheNumberOfKeysBWStartAndEnd(
       const std::string& given_start_key, const std::string& given_end_key,
       int level, FileMetaData* file_meta, Slice& useful_min_key,
       Slice& useful_max_key);
   void ResumeBackgroundWork();
+
+  // E4 trace of the last query that held the slot: estimate at admission vs
+  // what the compaction did. valid only if that query ran RangeReduce.
+  struct RRTrace {
+    bool valid = false;
+    int levels_qualifying = 0;
+    long long pred_entries = 0;            // in-range entries, all levels
+    long long pred_max_level_entries = 0;  // deepest-level proxy for V(q)
+    uint64_t pred_bytes = 0, pred_boundary_bytes = 0;
+    double score = 0, threshold = 0;       // policy score (0 if --adm_mode off)
+    double pred_hold_ms = -1;              // history EMA at admission
+    double est_us = 0;                     // estimator CPU time
+    uint64_t keys_read = 0, write_bytes = 0;
+    uint64_t in_bytes = 0, in_entries = 0, in_unknown = 0, out_entries = 0;
+    double hold_ms = 0;
+    // ms since the slot was taken (hold phases): background paused+drained, scan finished,
+    // partial flushes done, leftover part committed, background resumed (release follows at ~hold_ms)
+    double pause_ms = 0, scan_end_ms = 0, flushwait_ms = 0, commit_ms = 0, resume_ms = 0;
+    // split of commit_ms - flushwait_ms: output Finish, Flush+Sync+Close, input properties reads, LogAndApply, SuperVersion install
+    double tp_finish_ms = 0, tp_sync_ms = 0, tp_props_ms = 0, tp_manifest_ms = 0, tp_install_ms = 0;
+  } last_rr_trace_;
 
   Status GetProperty(std::string prop_name, std::string* prop) override;
 
@@ -95,6 +124,18 @@ class ArenaWrappedDBIter : public Iterator {
                  bool /*rqdc_enabled*/,
                  long long /*min_entries_shld_be_read_per_lvl*/) override;
   Status Reset(uint64_t& /*total_keys_read*/, bool& /*did_run_RR*/) override;
+
+  // Version A (--rr_async_tail): Reset() hands the commit tail to a worker and returns at scan end. The finished trace
+  // of that compaction appears in the cell the worker fills; the caller takes it (once) right after Reset().
+  struct AsyncTail;
+  std::shared_ptr<AsyncTail> TakePendingTail() {
+    auto p = std::move(pending_tail_);
+    pending_tail_.reset();
+    return p;
+  }
+  static bool TailReady(const std::shared_ptr<AsyncTail>& t);
+  static const RRTrace& TailTrace(const std::shared_ptr<AsyncTail>& t);
+  static void WaitAllTails();  // blocks until every worker has released its slot (process-wide)
 
   void Init(Env* env, const ReadOptions& read_options,
             const ImmutableOptions& ioptions,
@@ -121,6 +162,11 @@ class ArenaWrappedDBIter : public Iterator {
   ColumnFamilyData* cfd_ = nullptr;
   DBImpl* db_impl_ = nullptr;
   ReadOptions read_options_;
+  bool holds_rr_slot_ = false;  // this iterator owns DBImpl::rr_slot_
+  std::shared_ptr<AsyncTail> pending_tail_;  // version A: cell of the tail handed to a worker
+  DecisionCell local_cell_;     // selector result, before the slot is held
+  int local_last_level_ = 0;
+  bool built_rr_ = false;  // RangeReduce flag its internal iterators were built with
   ReadCallback* read_callback_;
   bool expose_blob_index_ = false;
   bool allow_refresh_ = true;
