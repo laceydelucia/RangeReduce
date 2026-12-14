@@ -545,6 +545,9 @@ class DBImpl : public DB {
     std::unordered_map<int, std::queue<std::shared_ptr<RangeReduceOutputs>>> outputs;
     std::unique_ptr<VersionEdit> only_deletes{new VersionEdit()};
     std::vector<FileMetaData*> marked;  // input files marked being_compacted; unmarked on discard
+    // Guard: files the counting scan found per level (see CommitRRStateImpl) and the interval it chose.
+    std::map<int, std::set<uint64_t>> counted;
+    int start_level = 0, end_level = -1;
     ReadOptions read_options;
     std::atomic<bool> error{false};
     std::unique_ptr<std::list<uint64_t>::iterator> pending_output;  // keeps this compaction's output file numbers out of obsolete-file scans
@@ -604,11 +607,15 @@ class DBImpl : public DB {
     std::atomic<bool> range_reduce_seen_error_{false};
     // Input files marked being_compacted by this query; unmarked if its compaction is discarded.
     std::vector<FileMetaData*> rr_marked_files_;
+    // Files the counting scan (CanPerformRangeQueryCompaction) found per level; compared with the files actually marked.
+    std::map<int, std::set<uint64_t>> rr_counted_files_;
     std::unique_ptr<std::list<uint64_t>::iterator> rr_pending_output_;
     uint64_t rr_diag_cur_id_ = 0;
     // --rr_no_pause: input files marked at acquire and not yet requested; the compaction picker's reservation id for this key range.
     std::vector<FileMetaData*> premarked;
     uint64_t res_id = 0;
+    // File bytes read by this compaction's partial-flush threads (their own iostats), a cross-check on the global tickers.
+    std::atomic<uint64_t> rr_partial_flush_bytes_{0};
     std::atomic<int> flush_outstanding{0};  // partial-flush requests of this compaction not yet finished
     std::string ext_lo, ext_hi;             // key extent reserved at acquire (query range + files it may mark)
     std::chrono::steady_clock::time_point rr_hold_start_;
@@ -666,6 +673,7 @@ class DBImpl : public DB {
     free_ctx->rr_last_write_bytes_ = 0;
     free_ctx->rr_last_in_bytes_ = free_ctx->rr_last_in_entries_ = free_ctx->rr_last_in_unknown_ = 0;
     free_ctx->rr_last_out_entries_ = 0;
+    free_ctx->rr_partial_flush_bytes_.store(0, std::memory_order_relaxed);
     int a = rr_active_.fetch_add(1) + 1;
     int m = rr_max_active_.load();
     while (a > m && !rr_max_active_.compare_exchange_weak(m, a)) {

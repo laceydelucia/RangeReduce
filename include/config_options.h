@@ -340,6 +340,21 @@ void configOptions(std::unique_ptr<DBEnv> &env, Options *options,
   read_options->upper_threshold = env->upper_threshold;
   // read_options->range_query_options->initiate();
 
+  if (env->rr_policy == "cost_benefit") {
+    read_options->rr_policy = RRPolicy::kCostBenefit;
+  } else if (env->rr_policy == "adaptive_rho") {
+    read_options->rr_policy = RRPolicy::kAdaptiveRho;
+  } else {
+    read_options->rr_policy = RRPolicy::kFixed;
+  }
+  read_options->rr_inputs.write_weight = env->rr_write_weight;
+  // Entries are constant-size in this harness's workloads, matching the
+  // paper's own cost model (Table I's E); see DESIGN_NOTES.md.
+  read_options->rr_avg_entry_bytes = static_cast<float>(env->entry_size);
+  // rr_inputs are per-query and set by the
+  // driver (via Iterator::SetRangeReduceParams) right before each range
+  // query, from the heat/churn tracker.
+
   options->enable_level_renaming = env->enable_level_renaming;
 
 #pragma endregion // [RangeReduce]
@@ -354,10 +369,13 @@ void configOptions(std::unique_ptr<DBEnv> &env, Options *options,
     options->statistics.reset();
     options->statistics = rocksdb::CreateDBStatistics();
   } else {
-#ifdef PROFILE
+#if defined(PROFILE) || defined(TIMER)
+    // TIMER's per-query CSV (C3) reads RANGEREDUCE_FILE_WRITE_BYTES and
+    // ITER_BYTES_READ ticker deltas, so statistics must exist even when
+    // perf-io-stat wasn't requested.
     options->statistics.reset();
     options->statistics = rocksdb::CreateDBStatistics();
-#endif // PROFILE
+#endif // PROFILE || TIMER
   }
 
   // NOTE: Keep this block in last of this file

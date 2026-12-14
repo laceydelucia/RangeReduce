@@ -51,6 +51,10 @@ struct LevelOverlap {
   int compaction_score_level = 0;
   bool qualifies = false;           // overlapping and above the per-level floor
   bool approximate = false;         // a partial file used the fallback fraction
+  // Cost-benefit inputs (from file metadata): numbers of the files counted as overlapping, and the raw key+value bytes and
+  // entry count of those that carry raw sizes.
+  std::vector<uint64_t> overlapping_files;
+  double raw_bytes = 0.0, raw_entries = 0.0;
 };
 
 struct OverlapEstimate {

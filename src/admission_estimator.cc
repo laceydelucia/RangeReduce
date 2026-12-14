@@ -77,6 +77,11 @@ OverlapEstimate EstimateOverlap(
 
       if (overlaps) {
         lo.files_overlapping++;
+        lo.overlapping_files.push_back(fm->fd.GetNumber());
+        if (fm->num_entries > 0 && fm->raw_key_size > 0) {
+          lo.raw_bytes += static_cast<double>(fm->raw_key_size + fm->raw_value_size);
+          lo.raw_entries += static_cast<double>(fm->num_entries);
+        }
         long long in_range = num_entries;
         uint64_t in_bytes = file_bytes;
         if (partial) {

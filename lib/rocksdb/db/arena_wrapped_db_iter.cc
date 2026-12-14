@@ -9,6 +9,7 @@
 
 #include "db/arena_wrapped_db_iter.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <thread>
@@ -16,6 +17,7 @@
 #include "admission_estimator.h"
 #include "admission_policy.h"
 
+#include "db/range_reduce_cost_benefit.h"
 #include "logging/logging.h"
 #include "memory/arena.h"
 #include "rocksdb/env.h"
@@ -28,6 +30,15 @@
 // #define TIMEBREAK
 
 namespace ROCKSDB_NAMESPACE {
+
+// Bytes read from SST files so far, by all threads.
+static uint64_t SstBytesRead(DBImpl* db_impl) {
+  Statistics* stats = db_impl->immutable_db_options().statistics.get();
+  return stats == nullptr
+             ? 0
+             : stats->getTickerCount(LAST_LEVEL_READ_BYTES) +
+                   stats->getTickerCount(NON_LAST_LEVEL_READ_BYTES);
+}
 
 Status ArenaWrappedDBIter::GetProperty(std::string prop_name,
                                        std::string* prop) {
@@ -80,7 +91,11 @@ bool ArenaWrappedDBIter::CanPerformRangeQueryCompaction(
   auto storage_info = version->storage_info();
   local_cell_ = DecisionCell{};
   local_last_level_ = 0;
+  local_counted_.clear();
   last_rr_trace_ = RRTrace{};
+  last_rq_diagnostics_ = RangeQueryDiagnostics{};
+  last_rq_diagnostics_.policy = read_options_.rr_policy;
+  last_rq_diagnostics_.rho = read_options_.lower_threshold;
   const auto est_t0 = std::chrono::steady_clock::now();
 
   // B6: side-effect-free per-level overlap estimate (src/admission_estimator.*).
@@ -151,6 +166,21 @@ bool ArenaWrappedDBIter::CanPerformRangeQueryCompaction(
     }
   }
 
+  // Cost-benefit inputs (C6) and the guard's file list, taken from file metadata by the estimator.
+  std::vector<double> boundary_bytes;
+  double raw_bytes = 0.0, raw_entries = 0.0;
+  for (const auto& lo : est.levels) {
+    boundary_bytes.push_back(static_cast<double>(lo.boundary_bytes));
+    raw_bytes += lo.raw_bytes;
+    raw_entries += lo.raw_entries;
+    if (!lo.overlapping_files.empty()) {
+      local_counted_[lo.level].insert(lo.overlapping_files.begin(), lo.overlapping_files.end());
+    }
+  }
+
+  last_rq_diagnostics_.qualifying_entries.assign(
+      decision_matrix_meta_data.begin(), decision_matrix_meta_data.end());
+
   if (num_levels_are_overlapping <= 1) {
     DecisionCell best_decision_cell;
     local_cell_ = best_decision_cell;
@@ -184,6 +214,7 @@ bool ArenaWrappedDBIter::CanPerformRangeQueryCompaction(
                        decision.ReasonString(), decision.score,
                        decision.threshold);
         local_cell_ = DecisionCell{};
+        last_rq_diagnostics_.compacted = false;
         return false;
       }
     }
@@ -203,6 +234,7 @@ bool ArenaWrappedDBIter::CanPerformRangeQueryCompaction(
     // and end_level_
     if (succinct_kv_lvls.size() <= 1) {
       local_cell_ = DecisionCell{};
+      last_rq_diagnostics_.compacted = false;
       return false;
     }
 
@@ -219,6 +251,9 @@ bool ArenaWrappedDBIter::CanPerformRangeQueryCompaction(
           dc.end_level_ = last;
           local_cell_ = dc;
           local_last_level_ = last;
+          last_rq_diagnostics_.compacted = true;
+          last_rq_diagnostics_.chosen_start_level = first;
+          last_rq_diagnostics_.chosen_end_level = last;
           ROCKS_LOG_INFO(db_impl_->immutable_db_options().info_log,
                          "[Verbosity]: SuccinctKV Best decision cell: (%d, %d)",
                          first, last);
@@ -235,6 +270,9 @@ bool ArenaWrappedDBIter::CanPerformRangeQueryCompaction(
       dc.end_level_ = last;
       local_cell_ = dc;
       local_last_level_ = last;
+      last_rq_diagnostics_.compacted = true;
+      last_rq_diagnostics_.chosen_start_level = first;
+      last_rq_diagnostics_.chosen_end_level = last;
       ROCKS_LOG_INFO(db_impl_->immutable_db_options().info_log,
                      "[Verbosity]: SuccinctKV Best decision cell: (%d, %d)",
                      first, last);
@@ -242,7 +280,89 @@ bool ArenaWrappedDBIter::CanPerformRangeQueryCompaction(
     }
 
     local_cell_ = DecisionCell{};
+    last_rq_diagnostics_.compacted = false;
     return false;
+  }
+
+  // Score every interval. Only kCostBenefit acts on the scores; the ratio
+  // policies just log them, so the model can be compared at their decisions.
+  {
+    std::vector<double> q(decision_matrix_meta_data.begin(),
+                          decision_matrix_meta_data.end());
+    boundary_bytes.resize(q.size(), 0.0);
+    const RRScorerInputs& in = read_options_.rr_inputs;
+    range_reduce::ScoreParams p;
+    // Fall back to the configured entry size if no file carries raw sizes.
+    p.entry_bytes = raw_entries > 0 ? raw_bytes / raw_entries
+                                    : read_options_.rr_avg_entry_bytes;
+    double total_entries = 0.0;
+    for (double v : q) total_entries += v;
+    // O[b] if the range has history, else overwrites since the last
+    // compaction over the entries in range.
+    p.obsolete_fraction =
+        in.observed_obsolete >= 0
+            ? in.observed_obsolete
+            : (total_entries > 0
+                   ? std::min(1.0, in.overwrites_since_compaction /
+                                       total_entries)
+                   : 0.0);
+    p.future_queries = in.future_queries;
+    p.lifetime_discount = in.lifetime_discount;
+    p.write_weight = in.write_weight;
+    p.level_write_amp = in.level_write_amp;
+    p.level_read_amp = in.level_read_amp;
+    p.avoided_term = in.avoided_term;
+    p.run_cost_bytes = in.run_cost_bytes;
+    p.min_level_bytes =
+        static_cast<double>(min_entries_shld_be_read_per_lvl) * p.entry_bytes;
+    auto scores = range_reduce::ScoreIntervals(q, boundary_bytes, p);
+
+    last_rq_diagnostics_.obsolete_fraction = p.obsolete_fraction;
+    last_rq_diagnostics_.entry_bytes = p.entry_bytes;
+    last_rq_diagnostics_.candidates.reserve(scores.size());
+    for (const auto& c : scores) {
+      last_rq_diagnostics_.candidates.push_back(
+          {c.start_level, c.end_level, c.obsolete_entries, c.write_bytes,
+           c.saved_bytes, c.avoided_bytes, c.net_benefit});
+    }
+
+    if (in.force_start >= 0) {
+      const bool apply = in.force_start >= 1 && in.force_end > in.force_start &&
+                         in.force_end <= static_cast<int>(q.size());
+      DecisionCell dc;
+      if (apply) {
+        dc.start_level_ = in.force_start;
+        dc.end_level_ = in.force_end;
+        local_last_level_ = in.force_end;
+      }
+      local_cell_ = dc;
+      last_rq_diagnostics_.compacted = apply;
+      last_rq_diagnostics_.chosen_start_level = dc.start_level_;
+      last_rq_diagnostics_.chosen_end_level = dc.end_level_;
+      return apply;
+    }
+
+    if (read_options_.rr_policy == RRPolicy::kCostBenefit) {
+      auto best = range_reduce::BestInterval(scores);
+      if (best.start_level == 0) {
+        local_cell_ = DecisionCell{};
+        last_rq_diagnostics_.compacted = false;
+        return false;
+      }
+      DecisionCell dc;
+      dc.start_level_ = best.start_level;
+      dc.end_level_ = best.end_level;
+      local_cell_ = dc;
+      local_last_level_ = best.end_level;
+      last_rq_diagnostics_.compacted = true;
+      last_rq_diagnostics_.chosen_start_level = best.start_level;
+      last_rq_diagnostics_.chosen_end_level = best.end_level;
+      ROCKS_LOG_INFO(db_impl_->immutable_db_options().info_log,
+                     "[Verbosity]: Cost-benefit best decision cell: (%d, %d), "
+                     "net=%.1f",
+                     best.start_level, best.end_level, best.net_benefit);
+      return true;
+    }
   }
 
   std::vector<std::vector<DecisionCell>> decision_matrix(
@@ -289,6 +409,9 @@ bool ArenaWrappedDBIter::CanPerformRangeQueryCompaction(
     }
   }
 
+  last_rq_diagnostics_.compacted = best_decision_cell.GetStartLevel() != 0;
+  last_rq_diagnostics_.chosen_start_level = best_decision_cell.GetStartLevel();
+  last_rq_diagnostics_.chosen_end_level = best_decision_cell.GetEndLevel();
   return best_decision_cell.GetStartLevel() != 0;
 }
 
@@ -488,6 +611,12 @@ Status ArenaWrappedDBIter::Reset(uint64_t& total_keys_read, bool& did_run_RR) {
     last_rr_trace_.tp_props_ms = ctx->rr_tp_props_ms_;
     last_rr_trace_.tp_manifest_ms = ctx->rr_tp_manifest_ms_;
     last_rr_trace_.tp_install_ms = ctx->rr_tp_install_ms_;
+    // Per-query diagnostics (C3/E6). Read before ResumeBackgroundWork(), so no compaction reads are included
+    // (with --rr_no_pause or several slots the global SST tickers also count other compactions' reads).
+    last_rq_diagnostics_.input_entries = ctx->rr_last_in_entries_;
+    last_rq_diagnostics_.output_entries = ctx->rr_last_out_entries_;
+    last_rq_diagnostics_.sst_bytes_read = SstBytesRead(db_impl_) - rr_sst_read_start_;
+    last_rq_diagnostics_.partial_flush_bytes_read = ctx->rr_partial_flush_bytes_.load(std::memory_order_relaxed);
   }
   if (did_run_RR) {  // E4 trace; hold time feeds the policies' history
     last_rr_trace_.valid = true;
@@ -632,6 +761,8 @@ Status ArenaWrappedDBIter::Refresh(const std::string& start_key,
     return Refresh();
   };
   if (!rqdc_enabled) {
+    // Otherwise the previous query's diagnostics would be reported again.
+    last_rq_diagnostics_ = RangeQueryDiagnostics{};
     return plain_scan();
   }
 
@@ -671,6 +802,7 @@ Status ArenaWrappedDBIter::Refresh(const std::string& start_key,
   DBImpl::RRCtx* ctx = db_impl_->AcquireRRSlot(ext_lo_, ext_hi_, &range_conflict);
   if (ctx == nullptr) {
     db_impl_->RRDiagCand(range_conflict ? "range_reject" : "busy", start_key, end_key, dg_l0, dg_imm, diag_levels_);
+    last_rq_diagnostics_.compacted = false;
     return plain_scan();
   }
   if (range_reduce::AdmissionConfig::Global().rr_early_release &&
@@ -679,6 +811,7 @@ Status ArenaWrappedDBIter::Refresh(const std::string& start_key,
     db_impl_->rr_busy_rejects_++;
     db_impl_->RRDiagCand("range_reject", start_key, end_key, dg_l0, dg_imm, diag_levels_);
     db_impl_->ReleaseRRSlot(ctx);
+    last_rq_diagnostics_.compacted = false;
     return plain_scan();
   }
   rr_ctx_ = ctx;
@@ -695,6 +828,7 @@ Status ArenaWrappedDBIter::Refresh(const std::string& start_key,
   if (!no_pause) {
     pause_status = db_impl_->PauseBackgroundWork();
   }
+  rr_sst_read_start_ = SstBytesRead(db_impl_);  // after the pause: background reads are not counted
   bool proceed = pause_status.ok();
   if (no_pause) {
     proceed = false;
@@ -726,6 +860,7 @@ Status ArenaWrappedDBIter::Refresh(const std::string& start_key,
                                 std::chrono::steady_clock::now() - ctx->rr_hold_start_)
                                 .count();  // background work paused and drained (--rr_no_pause: inputs marked and range reserved)
   if (!proceed) {
+    last_rq_diagnostics_.compacted = false;
     ResumeBackgroundWork();
     db_impl_->RRDropPendingOutputs(ctx->rr_pending_output_);
     holds_rr_slot_ = false;
@@ -741,6 +876,7 @@ Status ArenaWrappedDBIter::Refresh(const std::string& start_key,
     // Publish the decision for DBIter and the partial flushes (this compaction's state).
     ctx->decision_cell_ = local_cell_;
     ctx->range_query_last_level_ = local_last_level_;
+    ctx->rr_counted_files_ = local_counted_;  // the commit-time guard compares it with the files actually marked
     ctx->was_decision_true = true;
     db_impl_->rr_compactions_++;
     ctx->added_last_table = false;

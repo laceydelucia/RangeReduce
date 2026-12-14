@@ -8,6 +8,8 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
 #pragma once
+#include <map>
+#include <set>
 #include <stdint.h>
 
 #include <iostream>
@@ -141,6 +143,19 @@ class ArenaWrappedDBIter : public Iterator {
   static bool TailReady(const std::shared_ptr<AsyncTail>& t);
   static const RRTrace& TailTrace(const std::shared_ptr<AsyncTail>& t);
   static void WaitAllTails();  // blocks until every worker has released its slot (process-wide)
+  // See Iterator::SetRangeReduceParams. Stored into read_options_ so the
+  // next CanPerformRangeQueryCompaction() (triggered by Refresh) sees it.
+  void SetRangeReduceParams(RRPolicy policy, float lower_threshold,
+                            const RRScorerInputs& inputs) override {
+    read_options_.rr_policy = policy;
+    // Only rho moves per query; upper_threshold keeps the configured --ub.
+    read_options_.lower_threshold = lower_threshold;
+    read_options_.rr_inputs = inputs;
+  }
+
+  const RangeQueryDiagnostics* GetRangeReduceDiagnostics() const override {
+    return &last_rq_diagnostics_;
+  }
 
   void Init(Env* env, const ReadOptions& read_options,
             const ImmutableOptions& ioptions,
@@ -174,6 +189,7 @@ class ArenaWrappedDBIter : public Iterator {
   std::shared_ptr<AsyncTail> pending_tail_;  // version A: cell of the tail handed to a worker
   DecisionCell local_cell_;     // selector result, before the slot is held
   int local_last_level_ = 0;
+  std::map<int, std::set<uint64_t>> local_counted_;  // files the estimator counted per level (the commit-time guard)
   bool built_rr_ = false;  // RangeReduce flag its internal iterators were built with
   ReadCallback* read_callback_;
   bool expose_blob_index_ = false;
@@ -181,6 +197,10 @@ class ArenaWrappedDBIter : public Iterator {
   // If this is nullptr, it means the mutable memtable does not contain range
   // tombstone when added under this DBIter.
   TruncatedRangeDelIterator** memtable_range_tombstone_iter_ = nullptr;
+  // Set by CanPerformRangeQueryCompaction(); see GetRangeReduceDiagnostics().
+  RangeQueryDiagnostics last_rq_diagnostics_;
+  // SST read tickers when the current merging query started.
+  uint64_t rr_sst_read_start_ = 0;
 };
 
 // Generate the arena wrapped iterator class.

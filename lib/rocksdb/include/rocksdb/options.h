@@ -25,6 +25,7 @@
 #include "rocksdb/env.h"
 #include "rocksdb/file_checksum.h"
 #include "rocksdb/listener.h"
+#include "rocksdb/rr_policy.h"
 #include "rocksdb/sst_partitioner.h"
 #include "rocksdb/types.h"
 #include "rocksdb/universal_compaction.h"
@@ -1641,6 +1642,15 @@ struct ReadOptions {
   float upper_threshold = 0;  // default: [inf]
   // number of entries overlap from upper to lower level
   float lower_threshold = 0;  // default: [0f]
+
+  // Level-selection policy for range-query-driven compaction; see
+  // rocksdb/rr_policy.h.
+  RRPolicy rr_policy = RRPolicy::kFixed;
+
+  // Inputs to the kCostBenefit scorer, set per-query by the driver's
+  // heat/churn tracker (see src/range_heat_tracker.h). Unused otherwise.
+  RRScorerInputs rr_inputs;
+  float rr_avg_entry_bytes = 0.0f;  // fallback if files carry no raw sizes
   // NOTE END
 
   // Specify to create a tailing iterator -- a special iterator that has a
