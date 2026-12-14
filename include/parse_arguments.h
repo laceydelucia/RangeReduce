@@ -133,6 +133,77 @@ int parse_arguments(int argc, char *argv[], std::unique_ptr<DBEnv> &env) {
       group1, "Y", "Range query selectivity [def: 0]",
       {'Y', "range_query_selectivity"});
 
+  // Cost-benefit level selection (RangeReduce_Cost_Benefit_Plan.md)
+  args::ValueFlag<std::string> rr_policy_cmd(
+      group1, "rr_policy",
+      "Level-selection policy: fixed | adaptive_rho | cost_benefit [def: fixed]",
+      {"rr_policy"});
+  args::ValueFlag<float> rr_write_weight_cmd(
+      group1, "rr_write_weight",
+      "Relative cost of a written byte vs. a read byte (w) [def: 1.0]",
+      {"rr_w", "rr_write_weight"});
+  args::ValueFlag<float> rr_level_write_amp_cmd(
+      group1, "rr_level_write_amp",
+      "Background write amplification per level (a_write)", {"rr_a"});
+  args::ValueFlag<float> rr_level_read_amp_cmd(
+      group1, "rr_level_read_amp",
+      "Background bytes read per level per byte moved (a_read)",
+      {"rr_a_read"});
+  args::ValueFlag<double> rr_horizon_factor_cmd(
+      group1, "rr_horizon_factor", "F_hat horizon as a multiple of H",
+      {"rr_horizon_factor"});
+  args::ValueFlag<std::string> rr_snaps_cmd(
+      group1, "rr_snaps",
+      "Replay harness: save a checkpoint before each of these ops (a,b,c)",
+      {"rr_snaps"});
+  args::ValueFlag<long> rr_load_ops_cmd(
+      group1, "rr_load_ops",
+      "Preload operations: settle after them and report changes from there",
+      {"rr_load_ops"});
+  args::ValueFlag<int> rr_no_auto_compaction_cmd(
+      group1, "rr_no_auto_compaction",
+      "Measurement aid: disable automatic compaction",
+      {"rr_no_auto_compaction"});
+  args::ValueFlag<int> rr_prior_only_cmd(
+      group1, "rr_prior_only", "Use only the o_hat prior [def: 0]",
+      {"rr_prior_only"});
+  args::ValueFlag<int> rr_avoided_term_cmd(
+      group1, "rr_avoided_term", "Use the Avoided term [def: 1]",
+      {"rr_avoided_term"});
+  args::ValueFlag<float> rr_run_cost_cmd(
+      group1, "rr_run_cost", "Bytes per removed sorted run (c_run)",
+      {"rr_c_run"});
+  args::ValueFlag<int> rr_settle_cmd(
+      group1, "rr_settle",
+      "Measurement aid: wait for compactions before each range query",
+      {"rr_settle"});
+  args::ValueFlag<long> rr_stop_after_cmd(
+      group1, "rr_stop_after",
+      "Measurement aid: no query-driven compaction after range query N",
+      {"rr_stop_after"});
+  args::ValueFlag<long> rr_force_at_cmd(
+      group1, "rr_force_at",
+      "Replay harness: range query whose decision --rr_force overrides",
+      {"rr_force_at"});
+  args::ValueFlag<std::string> rr_force_cmd(
+      group1, "rr_force", "Forced decision: none | paper | i,j", {"rr_force"});
+  args::ValueFlag<long> rr_heat_buckets_cmd(
+      group1, "rr_heat_buckets",
+      "Number of key-domain buckets in the heat/churn tracker [def: 1024]",
+      {"rr_buckets", "rr_heat_buckets"});
+  args::ValueFlag<double> rr_heat_half_life_cmd(
+      group1, "rr_heat_half_life",
+      "Half-life, in operations, of the heat/churn decay [def: 10000]",
+      {"rr_half_life", "rr_heat_half_life"});
+  args::ValueFlag<double> rr_adaptive_lo_cmd(
+      group1, "rr_adaptive_lo",
+      "Adaptive-rho band: below this update/query ratio, rho=1/(2T) [def: 0.5]",
+      {"rr_adaptive_lo"});
+  args::ValueFlag<double> rr_adaptive_hi_cmd(
+      group1, "rr_adaptive_hi",
+      "Adaptive-rho band: above this update/query ratio, rho=2/T [def: 2.0]",
+      {"rr_adaptive_hi"});
+
   // Fluid LSM parameters
   args::ValueFlag<float> smaller_lvl_runs_count_cmd(
       group1, "K", "Number of run in smaller levels", {'K', "k"});
@@ -314,6 +385,47 @@ int parse_arguments(int argc, char *argv[], std::unique_ptr<DBEnv> &env) {
       min_entries_shld_be_read_per_lvl_cmd
           ? args::get(min_entries_shld_be_read_per_lvl_cmd)
           : (env->entries_per_page * env->buffer_size_in_pages) / 2;
+  env->rr_policy =
+      rr_policy_cmd ? args::get(rr_policy_cmd) : env->rr_policy;
+  env->rr_write_weight = rr_write_weight_cmd
+                             ? args::get(rr_write_weight_cmd)
+                             : env->rr_write_weight;
+  if (rr_level_write_amp_cmd)
+    env->rr_level_write_amp = args::get(rr_level_write_amp_cmd);
+  if (rr_level_read_amp_cmd)
+    env->rr_level_read_amp = args::get(rr_level_read_amp_cmd);
+  if (rr_horizon_factor_cmd)
+    env->rr_horizon_factor = args::get(rr_horizon_factor_cmd);
+  if (rr_snaps_cmd)
+    env->rr_snaps = args::get(rr_snaps_cmd);
+  if (rr_load_ops_cmd)
+    env->rr_load_ops = args::get(rr_load_ops_cmd);
+  if (rr_no_auto_compaction_cmd)
+    env->disable_auto_compactions = args::get(rr_no_auto_compaction_cmd) != 0;
+  if (rr_prior_only_cmd)
+    env->rr_prior_only = args::get(rr_prior_only_cmd) != 0;
+  if (rr_avoided_term_cmd)
+    env->rr_avoided_term = args::get(rr_avoided_term_cmd) != 0;
+  if (rr_run_cost_cmd)
+    env->rr_run_cost = args::get(rr_run_cost_cmd);
+  if (rr_settle_cmd)
+    env->rr_settle = args::get(rr_settle_cmd) != 0;
+  if (rr_stop_after_cmd)
+    env->rr_stop_after = args::get(rr_stop_after_cmd);
+  if (rr_force_at_cmd)
+    env->rr_force_at = args::get(rr_force_at_cmd);
+  if (rr_force_cmd)
+    env->rr_force = args::get(rr_force_cmd);
+  env->rr_heat_buckets = rr_heat_buckets_cmd
+                             ? args::get(rr_heat_buckets_cmd)
+                             : env->rr_heat_buckets;
+  env->rr_heat_half_life = rr_heat_half_life_cmd
+                               ? args::get(rr_heat_half_life_cmd)
+                               : env->rr_heat_half_life;
+  env->rr_adaptive_lo =
+      rr_adaptive_lo_cmd ? args::get(rr_adaptive_lo_cmd) : env->rr_adaptive_lo;
+  env->rr_adaptive_hi =
+      rr_adaptive_hi_cmd ? args::get(rr_adaptive_hi_cmd) : env->rr_adaptive_hi;
   env->max_multi_trivial_move = max_multi_trivial_move_cmd
                                     ? args::get(max_multi_trivial_move_cmd)
                                     : env->max_multi_trivial_move;

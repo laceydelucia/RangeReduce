@@ -1,3 +1,712 @@
+# RangeReduce cost-benefit: evaluation results
+
+Results of the E tasks in `RangeReduce_Cost_Benefit_Plan_v2.md`. Method and
+decisions are in `DESIGN_NOTES.md`; the work log is `FINDINGS.md`. Raw runs are
+under `.vstats/` (not tracked by git).
+
+## Setup
+
+- Release build at commit 069d61e plus the frozen constants (uncommitted).
+- 8x scale: 32 MB load, 512 KB buffer, T = 6, 128 B entries, 2,500 queries,
+  selectivity 0.1 unless stated. Single-threaded.
+- Frozen constants: F_hat factor 1.00, a_write 5.6, a_read 6.0, c_run 4600 B,
+  w = 1.
+- Primary objective: bytes read + w x bytes written, after the load. Lower is
+  better; percentages are against RocksDB on the same workload.
+- Policies: RocksDB (no query compaction); rho = 1/T (the paper's rule);
+  cb_full (our cost-benefit rule).
+- Latency is reported only from runs made one at a time.
+
+## E0: pilot (done; cb_full rows STALE)
+
+**The cb_full rows below were run with c_run = 4600 and no Saved correction, before the
+freeze. Do not quote them as cost-benefit results.** The rocksdb and rho = 1/T rows stand.
+Current cb pilot numbers: see "Step e recheck" below.
+
+18 runs: 6 pilot workloads x 3 policies, 1 repetition, 4 in parallel. No failed
+runs: read counts check out and no [ERROR] in any db log. Pilot workloads were
+also used to fit the constants.
+
+| Workload | Policy | Objective (GB) | vs RocksDB | Query compactions | Query-driven writes (MB) | Query reads (GB) | Target levels |
+|---|---|---|---|---|---|---|---|
+| ow100_uniform_uniform | RocksDB | 12.149 | - | 0 | 0 | 11.313 | {} |
+| ow100_uniform_uniform | rho = 1/T | 10.776 | -11.3% | 345 | 632 | 9.891 | {'3': 62, '2': 283} |
+| ow100_uniform_uniform | cb_full | 10.441 | -14.1% | 82 | 346 | 9.587 | {'3': 79, '2': 3} |
+| ow100_hotset_hot | RocksDB | 12.602 | - | 0 | 0 | 11.819 | {} |
+| ow100_hotset_hot | rho = 1/T | 10.520 | -16.5% | 187 | 404 | 9.764 | {'2': 131, '3': 56} |
+| ow100_hotset_hot | cb_full | 10.530 | -16.4% | 63 | 263 | 9.761 | {'2': 4, '3': 59} |
+| ow1_uniform_uniform | RocksDB | 8.894 | - | 0 | 0 | 8.894 | {} |
+| ow1_uniform_uniform | rho = 1/T | 8.846 | -0.5% | 18 | 69 | 8.777 | {'3': 14, '2': 4} |
+| ow1_uniform_uniform | cb_full | 8.823 | -0.8% | 18 | 72 | 8.751 | {'3': 16, '2': 2} |
+| ow1_hotset_uniform | RocksDB | 8.936 | - | 0 | 0 | 8.936 | {} |
+| ow1_hotset_uniform | rho = 1/T | 8.807 | -1.4% | 16 | 61 | 8.746 | {'3': 12, '2': 4} |
+| ow1_hotset_uniform | cb_full | 8.832 | -1.2% | 16 | 67 | 8.765 | {'3': 12, '2': 4} |
+| ow0.01_hotset_uniform | RocksDB | 8.930 | - | 0 | 0 | 8.930 | {} |
+| ow0.01_hotset_uniform | rho = 1/T | 8.717 | -2.4% | 14 | 55 | 8.662 | {'3': 12, '2': 2} |
+| ow0.01_hotset_uniform | cb_full | 8.800 | -1.5% | 15 | 64 | 8.737 | {'3': 13, '2': 2} |
+| phase_shift | RocksDB | 8.941 | - | 0 | 0 | 8.941 | {} |
+| phase_shift | rho = 1/T | 8.760 | -2.0% | 15 | 55 | 8.705 | {'3': 13, '2': 2} |
+| phase_shift | cb_full | 8.758 | -2.0% | 14 | 55 | 8.703 | {'3': 13, '2': 1} |
+
+- Write-heavy (ow100): both rules save 11-17%. cb_full beats rho = 1/T on uniform
+  (by 3 points) and ties it on the hot set, with 63-82 compactions against
+  187-345 and 35-45% fewer query-driven bytes written.
+- The other four: both save 0.5-2.4% and differ from each other by at most 0.9
+  points, about the run-to-run noise (0.4%). No ranking.
+
+## Workload change (2026-12-08, before E4)
+
+By the user's decision, ow1 is replaced by ow10, and phase_shift is rebuilt by
+volume (1,125 read-heavy, 250 write-heavy and 1,125 read-heavy queries; 25K
+overwrites in the write phase). **Rows below for ow1_* and phase_shift* are from
+the old workloads and are superseded.**
+
+## E3: best fixed rho (sweep done on the current workloads)
+
+135 rows: 27 workloads x {off, 1/(4T), 1/(2T), 1/T, 2/T}, seed 1, no failures.
+Primary objective against RocksDB ("off"). Includes the ow10 and rebuilt
+phase_shift workloads. Winners are not yet confirmed on fresh seeds.
+
+| Workload | rho=1/(4T) | rho=1/(2T) | rho=1/T | rho=2/T | Best |
+|---|---|---|---|---|---|
+| ow100_uniform_uniform | -14.5% | -15.1% | -11.3% | -7.6% | 1/2T (-15.1%) |
+| ow100_uniform_hot | -13.0% | -12.2% | -11.4% | -8.8% | 1/4T (-13.0%) |
+| ow100_every100_uniform | -21.2% | -21.3% | -20.9% | -16.2% | 1/2T (-21.3%) |
+| ow100_every100_hot | -12.2% | -12.1% | -11.3% | -4.6% | 1/4T (-12.2%) |
+| ow100_hotset_uniform | -14.8% | -14.9% | -12.3% | -7.6% | 1/2T (-14.9%) |
+| ow100_hotset_hot | -17.0% | -16.9% | -16.5% | -13.2% | 1/4T (-17.0%) |
+| ow10_uniform_uniform | -0.3% | -0.3% | +0.2% | +0.4% | 1/2T (-0.3%) |
+| ow10_uniform_hot | -0.4% | -0.2% | -0.4% | +0.3% | 1/T (-0.4%) |
+| ow10_every100_uniform | -4.0% | -4.0% | -3.4% | -2.4% | 1/4T (-4.0%) |
+| ow10_every100_hot | -3.6% | -3.4% | -3.9% | -1.7% | 1/T (-3.9%) |
+| ow10_hotset_uniform | -1.1% | -1.4% | -1.1% | -0.8% | 1/2T (-1.4%) |
+| ow10_hotset_hot | +0.2% | -0.7% | -0.4% | +1.3% | 1/2T (-0.7%) |
+| ow0.01_uniform_uniform | -1.4% | -1.5% | -1.2% | -0.8% | 1/2T (-1.5%) |
+| ow0.01_uniform_hot | -0.6% | -0.4% | -0.6% | -0.1% | 1/4T (-0.6%) |
+| ow0.01_every100_uniform | -2.0% | -3.1% | -2.8% | -1.9% | 1/2T (-3.1%) |
+| ow0.01_every100_hot | -1.0% | -0.7% | -1.1% | +0.1% | 1/T (-1.1%) |
+| ow0.01_hotset_uniform | -1.7% | -2.0% | -2.4% | -0.8% | 1/T (-2.4%) |
+| ow0.01_hotset_hot | -2.0% | -1.7% | -1.5% | -1.3% | 1/4T (-2.0%) |
+| ow100_hotset_hot_sel0.001 | +0.4% | +0.4% | +0.4% | +0.9% | off (+0.0%) |
+| ow10_uniform_uniform_sel0.001 | -0.1% | +0.1% | +0.0% | +0.0% | 1/4T (-0.1%) |
+| ow0.01_hotset_uniform_sel0.001 | +0.7% | -0.0% | +1.9% | -2.3% | 2/T (-2.3%) |
+| ow100_hotset_hot_sel0.01 | -15.2% | -14.8% | -9.1% | -9.2% | 1/4T (-15.2%) |
+| ow10_uniform_uniform_sel0.01 | +0.1% | -0.6% | -0.6% | +0.1% | 1/2T (-0.6%) |
+| ow0.01_hotset_uniform_sel0.01 | +4.4% | +4.4% | +4.2% | -2.3% | 2/T (-2.3%) |
+| phase_shift | -1.5% | -2.7% | -2.3% | -1.1% | 1/2T (-2.7%) |
+| phase_shift_uniform | -1.9% | -2.2% | -0.1% | +0.7% | 1/2T (-2.2%) |
+| insert_heavy | -0.8% | -0.9% | -0.6% | -0.1% | 1/2T (-0.9%) |
+
+- Best fixed rho: 1/(2T) 12, 1/(4T) 8, 1/T 4, 2/T 2, off 1.
+- ow10 workloads save little (0.3-1.4%) except under every100 (3.9-4.0%).
+- Unchanged pilots, cb_full (E0) against the best rho: ow100_uniform_uniform
+  -14.1% vs -15.1%; ow100_hotset_hot -16.4% vs -17.0%; ow0.01_hotset_uniform
+  -1.5% vs -2.4%.
+- **To recheck after the Saved check:** on ow0.01_hotset_uniform cb_full is below
+  rho = 1/T (-1.5% vs -2.4%). Likely a c_run / Saved case (not yet tested).
+- ow10 and phase_shift: 8 flushes and 15 compactions after the load (may include
+  a few left from the load).
+
+Best rho per phase:
+
+| Workload | Phase 1 | Phase 2 | Phase 3 |
+|---|---|---|---|
+| phase_shift | 1/(2T) | 1/(4T) | 1/(2T) |
+| phase_shift_uniform | off | 1/(4T) | 1/(2T) |
+
+## E1: ow10_uniform_uniform, fixed rho (done, reported from the handoff)
+
+Change in objective vs RocksDB, one seed: rho = 0 (merge to bottom) +8.2%, 1/(4T) -0.3%,
+1/(2T) -0.3%, 1/T +0.2%, 2/T +0.35%, 4/T +1.0%. Only the low-rho end helps and by about 0.3%,
+the size of run-to-run noise (0.4%).
+
+## C7: adaptive rho across phase_shift (done, reported from the handoff)
+
+Phase 1 chooses rho = 1/12; phase 2 mostly 1/3; phase 3 stays at 1/3 for all 1,125 queries.
+
+## E4: all 27 workloads, fresh seeds 2-4 (done; bytes only, latency is e4lat)
+
+Cells: objective change vs RocksDB of the same seed (negative = better), mean over seeds 2-4
+with (max-min spread in points). Objective = query SST reads + all RangeReduce and background
+writes and reads, w = 1. Non-cb policies ran on bin-32e199d9671812fb, cb_reads / cb_full (Saved x 8.5,
+c_run 0) on bin-92872a6c75e1d6ad; fixed policies were checked unchanged between the two (DESIGN_NOTES.md).
+"oracle" = the best fixed rho of E3's seed-1 sweep, run fresh on seeds 2-4. Pilot rows are fit data,
+not held-out. Script: scripts/eval/e4_table.py.
+
+| Workload | set | merge_bottom | rho_1_T | oracle | adaptive_rho | cb_reads | cb_full | oracle seed 1 (E3) | cb_full - oracle | cb_full - rho_1/T |
+|---|---|---|---|---|---|---|---|---|---|---|
+| insert_heavy | held-out | -0.98 (0.18) | -0.90 (0.49) | -1.00 (0.62) | -0.93 (0.02) | +0.06 (0.17) | -0.79 (0.36) | -0.91 | +0.21 | +0.11 |
+| ow0.01_every100_hot | held-out | -1.09 (1.09) | -1.04 (0.89) | -1.04 (0.89) | -1.12 (1.10) | -0.03 (1.03) | -1.63 (1.69) | -1.05 | -0.59 | -0.59 |
+| ow0.01_every100_uniform | held-out | -1.30 (1.81) | -1.44 (1.17) | -1.17 (1.67) | -1.17 (1.68) | -0.22 (0.17) | -1.21 (1.69) | -3.15 | -0.04 | +0.23 |
+| ow0.01_hotset_hot | held-out | -0.37 (0.54) | -0.31 (2.12) | -0.80 (2.39) | -0.93 (2.22) | -0.38 (1.46) | -0.69 (1.00) | -2.04 | +0.11 | -0.38 |
+| ow0.01_hotset_uniform | pilot | -0.70 (1.19) | -0.28 (2.40) | -0.28 (2.40) | -0.65 (2.59) | -0.30 (0.79) | -0.36 (2.04) | -2.39 | -0.09 | -0.09 |
+| ow0.01_hotset_uniform_sel0.001 | held-out | -2.36 (4.65) | +0.07 (5.10) | +0.48 (3.67) | -0.27 (8.50) | +1.01 (4.50) | +1.06 (4.38) | -2.32 | +0.57 | +0.99 |
+| ow0.01_hotset_uniform_sel0.01 | held-out | +0.52 (5.62) | +1.14 (3.39) | +0.10 (0.30) | +1.20 (3.38) | +0.11 (0.29) | +0.14 (0.30) | -2.34 | +0.04 | -1.00 |
+| ow0.01_uniform_hot | held-out | -1.11 (0.34) | -1.03 (0.69) | -1.09 (0.33) | -1.09 (0.58) | +0.01 (0.20) | -0.94 (0.44) | -0.64 | +0.14 | +0.08 |
+| ow0.01_uniform_uniform | held-out | -1.13 (0.36) | -1.03 (0.83) | -1.10 (0.62) | -1.01 (0.35) | +0.01 (0.43) | -0.85 (0.19) | -1.47 | +0.24 | +0.17 |
+| ow100_every100_hot | held-out | -16.75 (5.96) | -17.55 (7.62) | -18.50 (7.22) | -13.79 (10.98) | -17.14 (7.39) | -18.55 (7.58) | -12.17 | -0.05 | -1.00 |
+| ow100_every100_uniform | held-out | -20.21 (0.56) | -19.03 (0.16) | -20.09 (0.82) | -15.03 (0.35) | -19.96 (1.21) | -20.55 (0.73) | -21.32 | -0.46 | -1.52 |
+| ow100_hotset_hot | pilot | +7.49 (7.26) | -18.87 (10.25) | -19.53 (10.98) | -14.75 (10.37) | -20.09 (8.81) | -17.95 (9.00) | -17.05 | +1.58 | +0.93 |
+| ow100_hotset_hot_sel0.001 | held-out | +2.08 (8.03) | +2.64 (6.70) | +0.00 (0.00) | -0.09 (1.74) | +2.01 (8.04) | +1.41 (3.00) | +0.35 | +1.41 | -1.24 |
+| ow100_hotset_hot_sel0.01 | held-out | -9.04 (13.17) | -7.44 (9.87) | -7.62 (10.20) | -7.74 (11.01) | -6.20 (8.84) | -6.13 (9.80) | -15.19 | +1.49 | +1.30 |
+| ow100_hotset_uniform | held-out | -2.65 (10.99) | -12.82 (4.39) | -15.24 (4.65) | -7.90 (2.97) | -15.13 (3.57) | -14.48 (4.54) | -14.90 | +0.76 | -1.66 |
+| ow100_uniform_hot | held-out | +4.12 (5.22) | -11.37 (3.74) | -13.57 (5.02) | -9.34 (3.53) | -12.75 (5.14) | -11.91 (5.38) | -12.97 | +1.66 | -0.53 |
+| ow100_uniform_uniform | pilot | -5.46 (2.53) | -11.81 (0.81) | -15.38 (0.54) | -8.30 (0.42) | -14.00 (0.30) | -14.27 (0.29) | -15.11 | +1.12 | -2.46 |
+| ow10_every100_hot | held-out | +6.04 (14.95) | -3.49 (3.33) | -3.49 (3.33) | -2.48 (3.88) | -3.08 (2.56) | -3.66 (1.69) | -3.95 | -0.17 | -0.17 |
+| ow10_every100_uniform | held-out | -0.29 (8.53) | -3.17 (2.19) | -3.32 (1.06) | -1.81 (1.90) | -3.60 (0.66) | -3.61 (1.21) | -3.97 | -0.29 | -0.43 |
+| ow10_hotset_hot | held-out | +35.97 (3.70) | -0.65 (1.12) | -0.42 (0.60) | +0.40 (1.06) | -3.15 (0.48) | -1.53 (0.85) | -0.68 | -1.11 | -0.88 |
+| ow10_hotset_uniform | pilot | +5.58 (4.90) | -0.64 (1.33) | -1.01 (0.60) | -0.02 (2.90) | -1.03 (1.18) | -1.03 (1.56) | -1.39 | -0.02 | -0.39 |
+| ow10_uniform_hot | held-out | +11.72 (6.45) | -0.58 (0.51) | -0.58 (0.51) | +0.36 (0.41) | -1.01 (0.65) | -0.69 (1.15) | -0.44 | -0.10 | -0.10 |
+| ow10_uniform_uniform | pilot | +9.37 (8.91) | -0.27 (0.39) | -0.45 (0.40) | +0.04 (0.29) | -0.69 (0.57) | -0.60 (0.64) | -0.30 | -0.15 | -0.33 |
+| ow10_uniform_uniform_sel0.001 | held-out | -0.89 (2.51) | -0.87 (2.50) | -0.04 (0.16) | -0.06 (0.20) | -2.18 (4.16) | -0.82 (2.60) | -0.05 | -0.78 | +0.05 |
+| ow10_uniform_uniform_sel0.01 | held-out | +0.06 (0.17) | +0.05 (0.10) | +0.04 (0.10) | +0.04 (0.06) | +0.03 (0.12) | +0.20 (0.57) | -0.58 | +0.15 | +0.15 |
+| phase_shift | pilot | +38.86 (17.61) | -0.17 (0.73) | -0.70 (1.12) | +0.04 (2.30) | -1.64 (1.16) | -0.25 (0.49) | -2.72 | +0.45 | -0.08 |
+| phase_shift_uniform | held-out | +29.05 (18.47) | -0.77 (0.32) | -2.22 (2.22) | -0.05 (0.48) | -0.88 (0.26) | -0.40 (1.39) | -2.17 | +1.83 | +0.37 |
+
+held-out (21 workloads): cb_full - oracle mean +0.240 (cb_full better on 9); cb_full - rho_1_T mean -0.288 (better on 12); cb_full - adaptive_rho mean -1.088
+  winner's curse: oracle gain vs RocksDB seed 1 (E3) mean -4.855, fresh seeds -4.318
+
+all (27 workloads): cb_full - oracle mean +0.294 (cb_full better on 12); cb_full - rho_1_T mean -0.314 (better on 17); cb_full - adaptive_rho mean -1.246
+  winner's curse: oracle gain vs RocksDB seed 1 (E3) mean -5.219, fresh seeds -4.742
+
+Reading (mine):
+- cb_full beats rho = 1/T on 17 of 27 workloads (mean 0.31 points) and beats the oracle on 12; it
+  loses to the oracle by 1.1-1.8 points on 6 write-heavy or phase-shift workloads
+  (ow100_uniform_uniform, ow100_hotset_hot(_sel0.01/_sel0.001), ow100_uniform_hot, phase_shift_uniform).
+  Differences below about 1 point are inside the spread of the seeds in most rows.
+- cb_reads (no Avoided term) is the best policy on several write-heavy rows and does nothing on most
+  ow0.01 rows (about 0, it rarely compacts); cb_full is the one that compacts there.
+- Winner's curse: the oracle's seed-1 gain over RocksDB averages -5.2% (all) against -4.7% on fresh
+  seeds, about 0.5 points optimistic. The oracle is selected on the same seed it is compared on in E3.
+- ow0.01_hotset_uniform (pilot): cb_full -0.36% vs rho = 1/T -0.28%: no longer below rho = 1/T; the
+  gap is inside the spread (2.0-2.4 points), so the earlier "cb below rho = 1/T" was not stable.
+- merge_bottom is much worse than RocksDB on the ow10 hot-set, ow10 every-100 and phase_shift workloads (up to +39%).
+
+## E4 latency (e4lat; done)
+
+6 held-out workloads x 7 policies x 3 seeds (126 runs), one run at a time with nothing else
+running (checked by run_eval.py), bin-92872a6c75e1d6ad. Mean and p99 of the driver's per-query
+latency, mean over the 3 seeds, ratio to RocksDB in brackets. Script: scripts/eval/e4lat_table.py.
+
+
+**mean latency (ms; ratio to RocksDB)**, mean of 3 seeds
+
+| Workload | rocksdb | rho_1_T | oracle | merge_bottom | adaptive_rho | cb_reads | cb_full |
+|---|---|---|---|---|---|---|---|
+| ow0.01_hotset_hot | 9.4 (1.00x) | 3.5 (0.37x) | 3.9 (0.42x) | 4.1 (0.43x) | 3.5 (0.37x) | 7.4 (0.79x) | 4.2 (0.45x) |
+| ow0.01_uniform_uniform | 9.2 (1.00x) | 3.9 (0.43x) | 3.4 (0.37x) | 3.5 (0.38x) | 3.6 (0.39x) | 8.8 (0.95x) | 4.0 (0.44x) |
+| ow100_hotset_uniform | 12.8 (1.00x) | 8.6 (0.67x) | 7.8 (0.61x) | 15.9 (1.25x) | 9.8 (0.77x) | 7.9 (0.62x) | 7.9 (0.61x) |
+| ow100_uniform_hot | 12.1 (1.00x) | 9.5 (0.78x) | 8.3 (0.69x) | 17.4 (1.43x) | 9.8 (0.81x) | 8.7 (0.72x) | 8.3 (0.69x) |
+| ow10_uniform_hot | 10.4 (1.00x) | 4.5 (0.43x) | 4.5 (0.43x) | 11.6 (1.12x) | 7.1 (0.68x) | 5.5 (0.53x) | 5.8 (0.56x) |
+| phase_shift_uniform | 9.7 (1.00x) | 4.8 (0.50x) | 4.9 (0.50x) | 14.5 (1.50x) | 4.7 (0.48x) | 7.3 (0.76x) | 6.3 (0.65x) |
+
+**p99 latency (ms; ratio to RocksDB)**, mean of 3 seeds
+
+| Workload | rocksdb | rho_1_T | oracle | merge_bottom | adaptive_rho | cb_reads | cb_full |
+|---|---|---|---|---|---|---|---|
+| ow0.01_hotset_hot | 10.9 (1.00x) | 6.7 (0.62x) | 8.8 (0.81x) | 8.7 (0.80x) | 7.1 (0.66x) | 10.9 (1.00x) | 8.8 (0.80x) |
+| ow0.01_uniform_uniform | 11.2 (1.00x) | 7.8 (0.70x) | 6.0 (0.54x) | 7.0 (0.63x) | 7.1 (0.64x) | 11.4 (1.02x) | 8.6 (0.77x) |
+| ow100_hotset_uniform | 19.0 (1.00x) | 61.0 (3.20x) | 65.3 (3.43x) | 67.6 (3.55x) | 55.6 (2.92x) | 61.5 (3.23x) | 63.3 (3.33x) |
+| ow100_uniform_hot | 18.9 (1.00x) | 53.3 (2.82x) | 56.8 (3.00x) | 64.6 (3.41x) | 53.1 (2.80x) | 60.2 (3.18x) | 61.7 (3.26x) |
+| ow10_uniform_hot | 14.1 (1.00x) | 27.9 (1.98x) | 27.9 (1.98x) | 53.8 (3.81x) | 30.1 (2.13x) | 19.4 (1.38x) | 37.1 (2.63x) |
+| phase_shift_uniform | 12.5 (1.00x) | 27.2 (2.17x) | 36.8 (2.94x) | 56.9 (4.54x) | 25.2 (2.01x) | 19.3 (1.54x) | 25.1 (2.00x) |
+
+Reading (mine):
+- Mean latency falls with every compacting policy except merge_bottom on write-heavy workloads
+  (+12% to +50%); cb_full is 0.45-0.69x of RocksDB, within 0.1x of the best fixed rho on 4 of 6
+  (but 0.17x worse on phase_shift_uniform, 0.13x on ow10_uniform_hot).
+- p99 is worse than RocksDB for every compacting policy on the four workloads with overwrites
+  (1.4-4.5x), because the compacting query itself is slow; cb_full is not better than rho = 1/T there
+  (ow10_uniform_hot 2.6x vs 2.0x). On the two ow0.01 workloads p99 improves (0.54-0.81x) for the
+  compacting policies, and cb_reads hardly compacts, so it stays at 1.0x.
+
+## E6: isolated decisions, paired replays (done, quiet machine)
+
+46 merging decisions from 6 workloads, none of them pilots (ow100_every100_uniform 9, ow100_uniform_hot 5
+(only 5 of 9 sampled points merged), ow0.01_uniform_uniform 8, ow0.01_every100_hot 8, ow10_hotset_hot 8,
+ow0.01_hotset_hot 8), from the cb_full seed-2 run of each (bin-92872a6c75e1d6ad, Saved x 8.5). Each
+point is replayed from its checkpoint with: no merge, cost-benefit's merge, and the paper's (rho = 1/T)
+merge, with no later query-driven compaction. Benefit = bytes(no merge) - bytes(merge) over the next
+N operations, reads + writes, w = 1 (positive = the merge paid). Noise floor: 11 repeated no-merge
+pairs, max difference 492 bytes (p90 0), so the replays are deterministic on a quiet machine.
+Data: .vstats/e6/ (e6.txt, breakeven.csv).
+
+| | N = 1K | N = 10K |
+|---|---|---|
+| Spearman(predicted Net, measured cb benefit) | **-0.02** | **0.07** |
+| cb merge pays (benefit > 0) | 18 of 46 | 27 of 46 |
+| mean / median cb benefit (MB) | -1.06 / -2.93 | +16.3 / +2.2 |
+| mean / median paper benefit (MB) | -1.20 / -1.53 | +15.9 / 0 |
+| cb better than paper / worse / same decision | 10 / 8 / 28 | 10 / 8 / 28 |
+| mean regret vs paper, (paper - cb) benefit | -0.13 MB (cb ahead) | -0.43 MB (cb ahead) |
+| paper beats cb by more than the noise floor | 8 of 46 (mean 7.6 MB) | 8 of 46 (mean 8.7 MB) |
+
+- **The predicted Net does not rank the decisions** (Spearman about 0 at both horizons); the pilot
+  values were 0.03 and -0.29. Every decision had positive predicted Net by construction, and the
+  measured benefit is negative in 28 of 46 at 1K operations.
+- Regret vs the paper's choice is small on average (cb slightly ahead) but made of a few large
+  disagreements in both directions (8 where the paper is better, 10 where cb is, 28 identical).
+- o_hat error (predicted / actually dropped obsolete entries, per workload): 0.83 (ow0.01_every100_hot),
+  0.21 (ow0.01_hotset_hot), 0.78 (ow10_hotset_hot), 0.89 (ow100_uniform_hot), 0.60 (ow100_every100_uniform);
+  n/a on ow0.01_uniform_uniform (nothing dropped). Low by 1.1-5x where it is defined, as on the pilots.
+- Break-even, medians over the points with a full 10K window (22 points): predicted k* (full) 0 against
+  measured 21.8 coverage-weighted queries (7 of 22 never break even); predicted k* (reads only) 38.8
+  against 28.9 measured (9 of 22 censored). At N = 1K most merges (14 of 22) are censored.
+- The script also prints a c_run verdict (measured / Saved without c_run = 1.92, 95% 1.30-3.38, "fit
+  c_run"); it is the pre-registered rule applied mechanically to these points and is NOT adopted:
+  c_run stays 0 (merges remove no sorted runs, so a per-run fit is not possible). Per-workload
+  measured/Saved ranges from -6929 to 1651 (Saved near 0), i.e. the ratio is not meaningful there.
+
+## E5: ablations of cb_full (done; 33 runs, one seed)
+
+Seed 1, bin-92872a6c75e1d6ad. Objective change vs RocksDB of the same seed (w = 1 in the objective;
+the w variants change only the weight the model uses), compactions in brackets. "base" is cb_full
+with Saved x 8.5 ("Saved corrected"); "saved_as_modeled" is the same with the multiplier at 1.
+The c_run4600 variant was dropped. These workloads include two pilots, so this is not held-out.
+
+| Variant | ow0.01_hotset_uniform | ow100_uniform_uniform | phase_shift |
+|---|---|---|---|
+| base | -1.89% (14 compactions) | -13.50% (83 compactions) | -2.22% (16 compactions) |
+| w0.5 | -1.45% (15 compactions) | -13.33% (84 compactions) | -2.99% (21 compactions) |
+| w2 | -1.91% (14 compactions) | -13.55% (78 compactions) | -0.86% (14 compactions) |
+| w4 | -1.93% (13 compactions) | -13.02% (75 compactions) | -0.87% (14 compactions) |
+| H1000 | -1.89% (14 compactions) | -13.99% (83 compactions) | -1.15% (17 compactions) |
+| H100000 | -1.89% (14 compactions) | -13.48% (84 compactions) | -1.72% (19 compactions) |
+| B256 | -1.47% (15 compactions) | -14.29% (81 compactions) | -2.91% (20 compactions) |
+| B4096 | -1.45% (15 compactions) | -13.36% (87 compactions) | -1.76% (19 compactions) |
+| no_avoided | -0.39% (6 compactions) | -14.08% (86 compactions) | -1.52% (20 compactions) |
+| saved_as_modeled | -1.46% (16 compactions) | -13.63% (75 compactions) | -2.91% (20 compactions) |
+| prior_only | -1.95% (14 compactions) | -13.09% (81 compactions) | -1.26% (18 compactions) |
+
+Reading (mine; one seed, run-to-run noise is 0.4% on ow100 and up to 1-2 points on the two
+low-overwrite workloads):
+- On ow100_uniform_uniform nothing matters beyond noise: all variants -13.0% to -14.3%.
+- Saved corrected (8.5) vs as modeled: -1.89% vs -1.46% on ow0.01_hotset_uniform, -13.50% vs -13.63% on
+  ow100, -2.22% vs -2.91% on phase_shift. The correction helps on one, is neutral on one and is worse
+  on one: no consistent effect, all within noise.
+- Dropping the Avoided term (no_avoided) cuts compactions on ow0.01_hotset_uniform from 14 to 6 and
+  loses 1.5 points there (-0.39%), the largest single ablation effect; it is slightly better on ow100.
+- phase_shift is the most sensitive workload (-0.86% to -2.99%), with larger w and the shorter half-life
+  (H1000) worse; none of it is more than a few points from base.
+
+## E7: break-even of merges (done, descriptive)
+
+50 cost-benefit merges from the four hot-set workloads, lengthened so each decision has 10K operations
+ahead (gen_e7.py; ow0.01 12,401 queries, ow10 3,410): ow0.01 hot churn 13, ow0.01 uniform churn 13,
+ow10 hot churn 12, ow10 uniform churn 12. Paired replays as in E6 (no-merge vs merge, no later
+query-driven compaction, noise floor 0 bytes). Break-even k = smallest number of later
+coverage-weighted queries at which the cumulative saving covers the merge's written bytes (w = 1); "full"
+also counts background reads and writes. The merging query's own extra reads count against the merge.
+Window N = 10K operations (N = 1K: 42 of 50 merges never break even, so it is not informative).
+
+| Workload | Merges | Full: never break even (censored) | Full: median measured k | Predicted k* (full, no c_run) | Reads-only: median measured k (censored) | Predicted k* (reads-only) |
+|---|---|---|---|---|---|---|
+| ow0.01_hotset_hot | 13 | 5 | 296.7 | 0 | 296.7 (5) | inf (Saved = 0) |
+| ow0.01_hotset_uniform | 13 | 6 | 898.7 | 0 | 898.7 (6) | inf |
+| ow10_hotset_hot | 12 | 4 | 55.0 | 0 | 102.6 (5) | 1587 |
+| ow10_hotset_uniform | 12 | 5 | 90.5 | 0 | 90.5 (5) | 5439 |
+
+- Pooled: 20 of 50 never break even in full (21 reads-only); median measured k 218 (full), 282 (reads-only).
+- The predicted full-pair break-even is 0 for at least half of the merges in every workload (the Avoided term alone covers
+  the Write), while the measured value is 55-900 queries: the model's break-even is far too optimistic.
+  Reads-only prediction is infinite on ow0.01 (Saved = 0) and 1.6K-5.4K on ow10, against measured 90-900:
+  here Saved is too small, as in the Saved check (measured / Saved 12 and 17 on ow10).
+- Spearman(predicted Net, measured benefit) over the 50 merges: 0.05 (N = 1K), 0.08 (N = 10K).
+- cb paid less than the paper's choice by more than the floor in 11 of 50 (1K) and 6 of 50 (10K).
+- The script's c_run verdict here is "inconclusive: c_run = 0, unresolved" (consistent with the freeze).
+
+
+## Before E0: timing runs
+
+Not part of the E suites. One seed, one run at a time, 8x, 2,500 queries.
+
+| Workload | Policy | vs RocksDB | Mean latency (ms) | Query compactions | Run time (s) |
+|---|---|---|---|---|---|
+| ow100_uniform_uniform | RocksDB | - | 12.6 | 0 | 75 |
+| ow100_uniform_uniform | rho = 1/T | -11.8% | 9.9 | 340 | 74 |
+| ow100_uniform_uniform | cb_full | -14.3% | 8.0 | 75 | 74 |
+| ow1_uniform_uniform | RocksDB | - | 9.6 | 0 | 61 |
+| ow1_uniform_uniform | rho = 1/T | -1.0% | 3.4 | 19 | 46 |
+| ow1_uniform_uniform | cb_full | -0.8% | 3.6 | 18 | 46 |
+| ow1_uniform_uniform | merge to bottom | -1.3% | 4.7 | 20 | 48 |
+| ow0.01_hotset_uniform | RocksDB | - | 9.6 | 0 | 60 |
+| ow0.01_hotset_uniform | rho = 1/T | -1.6% | 3.3 | 16 | 44 |
+| ow0.01_hotset_uniform | cb_full | -2.1% | 3.4 | 17 | 44 |
+
+Repeating one configuration moved the objective by about 0.4%.
+
+## Replay check (C8, task 6): passed after a fix
+
+"No compaction" replays from checkpoints against the original run, with
+background work counted from the first replayed query on both sides:
+objective differs by 0.000-0.002% (before the fix: 0.02-0.17%); compaction writes
+identical, repeats identical. A restored checkpoint previously knew the entry
+counts of only 20 files (RocksDB's limit at open), which broke the "paper" replay
+and refused some forced merges; the driver now opens restored checkpoints with
+max_open_files = -1. Earlier Saved-check passes are invalid and kept only as
+pass1/ and pass2_bad_restore/.
+
+## Saved check (valid pass; decides c_run)
+
+Six pilot workloads, 37 merges, first 3 coverage-weighted overlapping queries.
+
+| Workload | Measured / Saved | Merges | Mean saving per query (B) | Mean Saved (B) | Predicted / dropped obsolete entries |
+|---|---|---|---|---|---|
+| ow100_uniform_uniform | 3.78 | 2 | 51,365 | 13,605 | 0.30 |
+| ow100_hotset_hot | 10.7 | 3 | 409,212 | 38,145 | 0.17 |
+| ow10_uniform_uniform | 29.2 | 8 | 75,359 | 2,585 | 0.09 |
+| ow10_hotset_uniform | 12.7 | 8 | 89,643 | 7,058 | 0.19 |
+| ow0.01_hotset_uniform | undefined (Saved 0) | 8 | -36,606 | 0 | - |
+| phase_shift | undefined (Saved 0) | 8 | 117,932 | 0 | - |
+| **All (stratified bootstrap)** | **15.1 (95% 5.2-44)** | 37 | | | |
+
+Verdict: mismatch, measured larger. The fit is not possible (no sorted runs are
+removed), so **c_run = 0, unresolved**. Measured savings do not follow removed
+runs, and o_hat underestimates dropped entries 3-10x, which accounts for much of
+the gap. Spearman(predicted Net, measured benefit) over the 37 merges: 0.03 at
+N = 1K, -0.29 at N = 10K (pilots; not the E6 result). ow100 strata have only 2-3
+points. Per-query savings for the first 10 repeats are in
+.vstats/saved_check/decay_main.csv; they are noisy with no clear decay.
+
+
+## Saved mismatch: steps a and b (breakdown replays, pilots)
+
+Paired replays (merge vs forced no-merge, same checkpoint, no later query-driven compaction),
+1,500 operations after the merge, 3-10 merges per pilot, 47 merges, 22,235 control and 6,011
+overlapping query pairs. Script: scripts/eval/saved_breakdown.py (needs the replay binary's
+`--rr_qdetail`); data: .vstats/saved_check/breakdown/ (queries.csv, levels.csv).
+**Deviation:** these replays ran while a preflight and e4f byte runs were using the machine
+(not quiet). Control pairs are identical for 86-95% of queries and the control ratio is
+1.000, so load did not visibly bias the pairs. Free-running base runs do differ between
+repeats (the checkpoint states differ), so a point is only comparable within its own pair.
+
+| Workload | Merges | Control queries: merge/no-merge | Overlapping queries: merge/no-merge | Saved per overlapping query (B) | of which dropped obsolete entries (B) | Model Saved (B) |
+|---|---|---|---|---|---|---|
+| ow100_uniform_uniform | 3 | 1.0000 (37) | 1.0034 (5) | -11876 | 15586 | 21303 |
+| ow100_hotset_hot | 7 | 1.0002 (70) | 0.8952 (28) | 433688 | 355567 | 165819 |
+| ow10_uniform_uniform | 10 | 0.9997 (1078) | 0.9964 (282) | 12581 | 1271 | 1071 |
+| ow10_hotset_uniform | 10 | 1.0000 (1081) | 0.9851 (279) | 53029 | 3924 | 1134 |
+| ow0.01_hotset_uniform | 10 | 0.9998 (11706) | 0.9868 (3139) | 46513 | 0 | 0 |
+| phase_shift | 10 | 0.9999 (8263) | 0.9958 (2278) | 14946 | 0 | 0 |
+
+**a. Control.** Later queries that do not overlap the merged range read the same with and
+without the merge (ratio 0.9997-1.0002 on every pilot). Savings are not a global effect.
+
+**b. Breakdown (overlapping queries).**
+- ow100_hotset_hot: saving is 10.5% of query bytes and dropped obsolete entries explain about
+  82% of it (356 KB of 434 KB). The model's Saved (166 KB) is 2.6x low here (o_hat low).
+- The other five: the merge saves 0.4-1.5% of query bytes (53% to 66% of queries save
+  something, heavy-tailed). Dropped obsolete entries explain 0-8% of it (ow0.01 and
+  phase_shift have none at all). Files touched change by under 1 per query and block reads
+  by under 1; the packing, level-skipping and remainder columns of queries.csv are noisy and
+  change sign between workloads (see the sign of `packing` and `remainder`). **No single
+  component dominates.** Cause unknown (inferred, untested: per-file fixed read overhead, since
+  a query reads about 7x the bytes of the files it overlaps, and the merge reshapes the files
+  in range).
+
+## Saved correction (step c, frozen) and the E5 ablation
+
+No part dominates, so one multiplier m on Saved (Obs * E), c_run = 0, fitted on the pilot
+replays: m = sum of measured savings / sum of coverage * model Saved, over merges where model
+Saved > 0 (500 query pairs, 27 merges) = **8.5** (per-merge median 9.4). Per workload it is
+5.2 (ow100 hot), 22 (ow10 uniform), 98 (ow10 hot set), -1.2 (ow100 uniform); undefined where
+Saved = 0 (ow0.01, phase_shift: measured saving 0.4-1.3% of query bytes with nothing to scale).
+Pooling those too gives 78 (bootstrap 25-266), so the fit is not well determined: **one
+multiplier cannot describe these workloads**. Frozen at 8.5 anyway (the plan's fallback).
+Implemented as `--rr_saved_mult` (cost_benefit only; default 1; Write and Avoided unchanged;
+unit test added). E5 compares `cb_full` (8.5, "Saved corrected") with `cb_full:saved_as_modeled`
+(1.0); the c_run4600 variant is dropped.
+
+## Step e recheck: pilots, fresh seeds 2-4, cb_full (Saved x 8.5, c_run 0) vs best fixed rho
+
+Binary bin-92872a6c75e1d6ad. Objective change vs RocksDB (negative = better), mean over seeds 2-4
+and the max-min spread in points. "oracle" = best fixed rho of E3's seed-1 sweep.
+Pilots were used to fit the constants, so this is not a held-out claim.
+
+| Workload | oracle | cb_full | cb_full minus oracle |
+|---|---|---|---|
+| ow100_uniform_uniform | -15.38% (spread 0.54) | -14.27% (0.29) | +1.11 points (worse) |
+| ow100_hotset_hot | -19.53% (10.98) | -17.95% (9.0) | +1.58 (worse; spreads are large) |
+| ow10_uniform_uniform | -0.45% (0.40) | -0.60% (0.64) | -0.15 (better, within spread) |
+| ow10_hotset_uniform | -1.17% (1.10) | -1.04% (1.56) | +0.13 (within spread) |
+| ow0.01_hotset_uniform | -0.99% (1.50) | -0.85% (0.70) | +0.14 (within spread) |
+| phase_shift | -0.58% (0.71) | -0.12% (0.87) | +0.46 (worse, about the spread) |
+
+The corrected cb_full still does not beat the best fixed rho on any pilot clearly: it is worse
+by 1.1-1.6 points on both write-heavy workloads and ties within the spread on the other four.
+Nothing was tuned further. Frozen as is; E4 cb runs follow.
+
+## E8: figures and summary
+
+Figures (plain SVG, no matplotlib installed; script scripts/eval/e8_svg.py): results_figs/fig_e4.svg
+(per workload, cb_full minus the best fixed rho and minus rho = 1/T) and results_figs/fig_e6.svg
+(E6: predicted Net vs measured benefit). Tables are the ones above (E4, e4lat, E5, E6, E7).
+
+### Summary (all evaluations finished before 08:00 on 2026-12-09)
+
+- **Does cost-benefit beat the fixed ratio?** Against the paper's rho = 1/T: slightly, on average (cb_full
+  better on 17 of 27 workloads, mean 0.31 points of objective, mostly inside the seed spread). Against the
+  best fixed rho per workload (an oracle that needs a sweep): no, it is 0.29 points worse on average and
+  1.1-1.8 points worse on the 6 write-heavy / phase-shift workloads.
+- **Latency:** mean latency 0.45-0.69x RocksDB for cb_full, but p99 is 1.4-4.5x worse on workloads with
+  overwrites (the compacting query is slow), and cb_full is not better than rho = 1/T there.
+- **The model does not predict individual merges:** Spearman(predicted Net, measured benefit) is -0.02 / 0.07
+  (E6) and 0.05 / 0.08 (E7); the aggregate gains come from the policy compacting at sensible rates, not
+  from picking good merges.
+- **Frozen constants:** F_hat 1.00, a_write 5.6, a_read 6.0, c_run 0, Saved multiplier 8.5 (weak fit).
+
+### Model weaknesses, with evidence
+
+1. **Saved is wrong in kind, not just size.** Measured savings per overlapping query are 5-98x the model
+   on ow100_hotset_hot / ow10 workloads and exist (0.4-1.5% of query bytes) where the model says 0
+   (ow0.01, phase_shift: no obsolete entries dropped at all). One multiplier cannot fix that: per-workload
+   fits range from -1.2 to 98, pooled 78 (bootstrap 25-266); 8.5 was fitted only on merges with model
+   Saved > 0. (Saved mismatch section; E5 saved_as_modeled vs base shows no consistent effect.)
+2. **o_hat is low** by 1.1-11x where defined: predicted / dropped obsolete entries 0.09-0.30 on the pilots,
+   0.21-0.89 on E6, 0.17-0.25 on E7's ow10 workloads.
+3. **Net has no ranking power on individual decisions** (Spearman about 0, above); 28 of 46 E6 merges lose
+   bytes at N = 1K and 20 of 50 E7 merges never break even within 10K operations.
+4. **Break-even is far too optimistic:** predicted full k* is 0 (the Avoided term covers the Write) against
+   measured medians of 55-900 queries (E7).
+5. **F_hat misses phase_shift** (measured / predicted 0.066: its read phase is followed by a write phase)
+   and is untested on workloads with no query 10K operations ahead.
+6. **a averages unlike levels** (writes per flush: L1 7.3, L2 3.6-4.1, L3 0-0.2), so merges into L3 are
+   probably credited with avoided work that is not there.
+7. **Savings occur without removed sorted runs** (merges removed about 0 runs), so the c_run mechanism the
+   plan assumed is not what produces them; the real mechanism is unidentified (not packing, files or
+   blocks, per the breakdown).
+8. **Noise limits every comparison:** seed-to-seed spreads of 1-11 points on many workloads (E4), 0.4%
+   run-to-run on the pilots; E5 and E1 are single-seed. Free-running base runs differ between repeats
+   (checkpoint state), so only pairs from one checkpoint are comparable.
+
+### Process notes and caveats
+
+- Mixed binaries: non-cb E4 policies ran on bin-32e199d9671812fb, cb on bin-92872a6c75e1d6ad (fixed
+  policies checked unchanged: 0.02-0.06% vs 0.3% run-to-run). e4lat, E5 and the pilot recheck used the new one.
+- The Saved-mismatch breakdown replays ran while other byte runs were active (not quiet); E6, E7 and
+  e4lat ran alone. A first `e4pilot` run used seeds 1-3 before being fixed to 2-4 (seed 1 chose the
+  oracle); only seeds 2-4 are reported.
+- Pilot workloads were used to fit constants, so pilot rows are never held-out claims. E5 includes two pilots.
+- Nothing was committed or pushed.
+
+## E9–E11 (2026-12-12; worktree rr-single-slot) — appended summary
+
+## E9 (compactions_total = whole run; other columns = measurement window)
+
+### contended: mean (paired Δ vs first ± 95% CI half-width)
+| policy | n | compactions_total | cand_per_adm | contention | purged_mb_mean | purged_mb_per_slot_s | comp_per_s | nonrr_p50_ms | nonrr_p99_ms | read_amp |
+|---|---|---|---|---|---|---|---|---|---|---|
+| first | 5 | 221 | 9.66 | 0.895 | 3.53 | 18.9 | 1.33 | 29.4 | 556 | 1.09 |
+| benefit_12115.8 | 5 | 174 (-47±3.7) | 8.44 (-1.2±2) | 0.881 (-0.014±0.02) | 4.31 (+0.78±0.17) | 19.9 (+0.99±3.9) | 1 (-0.33±0.13) | 30.7 (+1.3±4.9) | 404 (-1.5e+02±6e+02) | 1.13 (+0.033±0.015) |
+| benefitrel_0.25 | 5 | 212 (-8.4±10) | 3.16 (-6.5±1.6) | 0.682 (-0.21±0.021) | 3.54 (+0.0069±0.14) | 17.1 (-1.7±1.5) | 1.36 (+0.03±0.12) | 30.8 (+1.4±2.5) | 285 (-2.7e+02±5.9e+02) | 1.14 (+0.047±0.011) |
+| cb_-7.47004e+06 | 5 | 231 (+11±10) | 3.65 (-6±2.1) | 0.722 (-0.17±0.056) | 3.4 (-0.13±0.19) | 18 (-0.82±3.8) | 1.5 (+0.17±0.21) | 30.1 (+0.73±2.8) | 529 (-27±1.3e+03) | 1.12 (+0.029±0.015) |
+| quiet_3 | 5 | 217 (-3.6±13) | 2.34 (-7.3±1.6) | 0.572 (-0.32±0.024) | 3.65 (+0.11±0.34) | 19 (+0.097±4.4) | 1.54 (+0.21±0.13) | 40.7 (+11±19) | 392 (-1.6e+02±6.5e+02) | 1.17 (+0.079±0.072) |
+| scanonly | 5 | 0 (-2.2e+02±7.2) | nan | nan | nan | nan | 0 (-1.3±0.12) | 65.4 (+36±17) | 1.05e+03 (+4.9e+02±6.8e+02) | 1.48 (+0.39±0.01) |
+| serialized | 5 | 220 (-0.4±6.1) | 1 (-8.7±1.7) | 0 (-0.9±0.016) | 2.71 (-0.82±0.28) | 5.97 (-13±2.2) | 0.0617 (-1.3±0.13) | 31.8 (+2.5±3.2) | 1.58e+04 (+1.5e+04±4.1e+03) | 1.06 (-0.034±0.0094) |
+
+### light: mean (paired Δ vs first ± 95% CI half-width)
+| policy | n | compactions_total | cand_per_adm | contention | purged_mb_mean | purged_mb_per_slot_s | comp_per_s | nonrr_p50_ms | nonrr_p99_ms | read_amp |
+|---|---|---|---|---|---|---|---|---|---|---|
+| first | 3 | 202 | 1.32 | 0.244 | 3.66 | 27.2 | 1.28 | 29.9 | 85.5 | 1.12 |
+| benefit_12115.8 | 3 | 154 (-48±17) | 1.31 (-0.0097±0.041) | 0.238 (-0.0056±0.024) | 4.26 (+0.6±0.073) | 30 (+2.7±3.4) | 0.956 (-0.33±0.16) | 31 (+1±0.93) | 98.7 (+13±27) | 1.17 (+0.051±0.036) |
+| benefitrel_0.25 | 3 | 96 (-1.1e+02±12) | 1.24 (-0.087±0.088) | 0.19 (-0.054±0.061) | 4.21 (+0.55±0.41) | 31 (+3.8±4.7) | 0.539 (-0.74±0.17) | 33.8 (+3.9±4.7) | 87.6 (+2.1±27) | 1.32 (+0.2±0.011) |
+| cb_-7.47004e+06 | 3 | 133 (-69±29) | 1.13 (-0.19±0.014) | 0.117 (-0.13±0.018) | 3.69 (+0.033±0.3) | 28.9 (+1.7±4.1) | 0.989 (-0.29±0.073) | 33.3 (+3.3±2.4) | 80.8 (-4.7±19) | 1.32 (+0.2±0.04) |
+| quiet_3 | 3 | 203 (+0.33±3.8) | 1.31 (-0.014±0.031) | 0.236 (-0.0079±0.018) | 3.64 (-0.02±0.15) | 28.6 (+1.4±3.9) | 1.29 (+0.0083±0.021) | 28.9 (-0.97±3) | 77.5 (-8±18) | 1.12 (-0.0021±0.002) |
+| scanonly | 3 | 0 (-2e+02±8.7) | nan | nan | nan | nan | 0 (-1.3±0.18) | 36.6 (+6.7±2.4) | 77.5 (-7.9±17) | 1.48 (+0.36±0.017) |
+
+## E10 (whole-run compaction counts)
+
+### conf: mean (paired Δ vs first ± 95% CI half-width)
+| policy | n | compactions_total | cand_per_adm | contention | purged_mb_mean | purged_mb_per_slot_s | comp_per_s | nonrr_p50_ms | nonrr_p99_ms | read_amp |
+|---|---|---|---|---|---|---|---|---|---|---|
+| first | 10 | 223 | 8.6 | 0.883 | 3.48 | 20.3 | 0.637 | 26.9 | 141 | 1.08 |
+| mergeableE_0.1 | 10 | 152 (-71±4) | 1.93 (-6.7±0.54) | 0.48 (-0.4±0.014) | 4.96 (+1.5±0.095) | 23.8 (+3.5±1.2) | 0.47 (-0.17±0.037) | 27 (+0.079±0.59) | 115 (-26±25) | 1.11 (+0.027±0.0038) |
+
+### light: mean (paired Δ vs first ± 95% CI half-width)
+| policy | n | compactions_total | cand_per_adm | contention | purged_mb_mean | purged_mb_per_slot_s | comp_per_s | nonrr_p50_ms | nonrr_p99_ms | read_amp |
+|---|---|---|---|---|---|---|---|---|---|---|
+| first | 5 | 199 | 1.36 | 0.264 | 3.68 | 28.4 | 1.28 | 29.6 | 78.4 | 1.12 |
+| mergeableE_0.1 | 5 | 61.2 (-1.4e+02±4.5) | 1.21 (-0.15±0.074) | 0.175 (-0.089±0.044) | 6.86 (+3.2±0.21) | 45.6 (+17±2.1) | 0.313 (-0.97±0.019) | 34.2 (+4.6±1.4) | 75.1 (-3.3±12) | 1.34 (+0.22±0.017) |
+| mergeableE_0.3 | 5 | 104 (-95±10) | 1.2 (-0.16±0.045) | 0.164 (-0.099±0.033) | 5.65 (+2±0.14) | 39.1 (+11±1.4) | 0.622 (-0.66±0.064) | 31.9 (+2.3±1.5) | 73.9 (-4.5±6.4) | 1.24 (+0.11±0.014) |
+| mergeableE_0.5 | 5 | 135 (-64±3.7) | 1.24 (-0.12±0.055) | 0.193 (-0.071±0.033) | 4.91 (+1.2±0.087) | 34.8 (+6.4±0.84) | 0.838 (-0.45±0.028) | 31 (+1.4±1.2) | 79.1 (+0.73±6.3) | 1.19 (+0.071±0.0044) |
+
+### skew: mean (paired Δ vs first ± 95% CI half-width)
+| policy | n | compactions_total | cand_per_adm | contention | purged_mb_mean | purged_mb_per_slot_s | comp_per_s | nonrr_p50_ms | nonrr_p99_ms | read_amp |
+|---|---|---|---|---|---|---|---|---|---|---|
+| first | 5 | 224 | 8.86 | 0.886 | 3.42 | 20.4 | 1.32 | 27.3 | 142 | 1.09 |
+| benefit_12115.8 | 5 | 175 (-49±14) | 6.86 (-2±0.81) | 0.854 (-0.032±0.0067) | 4.27 (+0.85±0.28) | 22.3 (+1.9±4.1) | 0.932 (-0.39±0.12) | 28.3 (+0.99±2.5) | 143 (+0.39±65) | 1.12 (+0.029±0.012) |
+| mergeableE_0.1 | 5 | 144 (-81±8.8) | 1.99 (-6.9±1.2) | 0.496 (-0.39±0.028) | 5.05 (+1.6±0.21) | 22.3 (+2±4.9) | 0.87 (-0.45±0.06) | 29.8 (+2.5±3.7) | 184 (+41±1.1e+02) | 1.13 (+0.042±0.015) |
+| mergeableE_0.3 | 5 | 172 (-52±11) | 3.61 (-5.2±1.3) | 0.72 (-0.17±0.043) | 4.28 (+0.87±0.1) | 19.8 (-0.6±2.7) | 1.02 (-0.3±0.13) | 28.6 (+1.3±0.87) | 166 (+24±54) | 1.1 (+0.013±0.015) |
+| mergeableE_0.5 | 5 | 186 (-38±10) | 5.2 (-3.7±1.4) | 0.807 (-0.079±0.027) | 4.03 (+0.61±0.1) | 21.1 (+0.7±3.7) | 1.08 (-0.24±0.13) | 27.4 (+0.041±2.2) | 237 (+95±2.2e+02) | 1.09 (+0.0029±0.014) |
+
+### uni: mean (paired Δ vs first ± 95% CI half-width)
+| policy | n | compactions_total | cand_per_adm | contention | purged_mb_mean | purged_mb_per_slot_s | comp_per_s | nonrr_p50_ms | nonrr_p99_ms | read_amp |
+|---|---|---|---|---|---|---|---|---|---|---|
+| first | 5 | 223 | 9.33 | 0.892 | 3.48 | 19.1 | 1.32 | 27.9 | 277 | 1.09 |
+| benefit_12115.8 | 5 | 177 (-46±6.2) | 7.61 (-1.7±1.6) | 0.867 (-0.025±0.021) | 4.34 (+0.86±0.096) | 21.6 (+2.5±4.9) | 0.982 (-0.34±0.086) | 28.3 (+0.32±3.2) | 553 (+2.8e+02±8.5e+02) | 1.12 (+0.027±0.015) |
+| mergeableE_0.1 | 5 | 142 (-81±3.8) | 2 (-7.3±1.2) | 0.5 (-0.39±0.03) | 5.11 (+1.6±0.16) | 24 (+4.8±4.1) | 0.86 (-0.46±0.054) | 27.8 (-0.093±4.6) | 181 (-97±3.4e+02) | 1.13 (+0.041±0.015) |
+| mergeableE_0.3 | 5 | 168 (-55±5) | 3.38 (-5.9±1.2) | 0.703 (-0.19±0.028) | 4.37 (+0.9±0.23) | 20.7 (+1.5±4.5) | 0.945 (-0.38±0.045) | 28.4 (+0.44±3.6) | 555 (+2.8e+02±8.1e+02) | 1.1 (+0.0035±0.01) |
+| mergeableE_0.5 | 5 | 180 (-43±7.5) | 4.92 (-4.4±1.3) | 0.795 (-0.097±0.028) | 4.12 (+0.64±0.22) | 22.5 (+3.4±4.1) | 1.01 (-0.32±0.12) | 26.4 (-1.5±3.2) | 536 (+2.6e+02±8.3e+02) | 1.09 (-0.0031±0.0064) |
+
+## E10, window totals (compactions, purged MB sum, RR write MB)
+
+### conf: mean (paired Δ vs first ± 95% CI half-width)
+| policy | n | compactions | purged_mb_sum | write_mb_sum | purged_mb_mean | purged_mb_per_slot_s | nonrr_p50_ms | nonrr_p99_ms | read_amp |
+|---|---|---|---|---|---|---|---|---|---|
+| first | 10 | 153 | 532 | 2.76e+03 | 3.48 | 20.3 | 26.9 | 141 | 1.08 |
+| mergeableE_0.1 | 10 | 113 (-40±8.9) | 559 (+27±33) | 2.34e+03 (-4.2e+02±1.7e+02) | 4.96 (+1.5±0.095) | 23.8 (+3.5±1.2) | 27 (+0.079±0.59) | 115 (-26±25) | 1.11 (+0.027±0.0038) |
+
+### light: mean (paired Δ vs first ± 95% CI half-width)
+| policy | n | compactions | purged_mb_sum | write_mb_sum | purged_mb_mean | purged_mb_per_slot_s | nonrr_p50_ms | nonrr_p99_ms | read_amp |
+|---|---|---|---|---|---|---|---|---|---|
+| first | 5 | 154 | 567 | 2.84e+03 | 3.68 | 28.4 | 29.6 | 78.4 | 1.12 |
+| mergeableE_0.1 | 5 | 37.6 (-1.2e+02±2.3) | 258 (-3.1e+02±31) | 777 (-2.1e+03±30) | 6.86 (+3.2±0.21) | 45.6 (+17±2.1) | 34.2 (+4.6±1.4) | 75.1 (-3.3±12) | 1.34 (+0.22±0.017) |
+| mergeableE_0.3 | 5 | 74.6 (-79±7.7) | 421 (-1.5e+02±28) | 1.5e+03 (-1.3e+03±1.4e+02) | 5.65 (+2±0.14) | 39.1 (+11±1.4) | 31.9 (+2.3±1.5) | 73.9 (-4.5±6.4) | 1.24 (+0.11±0.014) |
+| mergeableE_0.5 | 5 | 101 (-53±3.4) | 494 (-73±13) | 1.97e+03 (-8.7e+02±82) | 4.91 (+1.2±0.087) | 34.8 (+6.4±0.84) | 31 (+1.4±1.2) | 79.1 (+0.73±6.3) | 1.19 (+0.071±0.0044) |
+
+### skew: mean (paired Δ vs first ± 95% CI half-width)
+| policy | n | compactions | purged_mb_sum | write_mb_sum | purged_mb_mean | purged_mb_per_slot_s | nonrr_p50_ms | nonrr_p99_ms | read_amp |
+|---|---|---|---|---|---|---|---|---|---|
+| first | 5 | 159 | 542 | 2.9e+03 | 3.42 | 20.4 | 27.3 | 142 | 1.09 |
+| benefit_12115.8 | 5 | 112 (-47±15) | 477 (-65±30) | 2.22e+03 (-6.7e+02±2.9e+02) | 4.27 (+0.85±0.28) | 22.3 (+1.9±4.1) | 28.3 (+0.99±2.5) | 143 (+0.39±65) | 1.12 (+0.029±0.012) |
+| mergeableE_0.1 | 5 | 104 (-54±7.2) | 527 (-15±33) | 2.14e+03 (-7.6e+02±1.5e+02) | 5.05 (+1.6±0.21) | 22.3 (+2±4.9) | 29.8 (+2.5±3.7) | 184 (+41±1.1e+02) | 1.13 (+0.042±0.015) |
+| mergeableE_0.3 | 5 | 123 (-36±15) | 525 (-17±61) | 2.47e+03 (-4.3e+02±3.4e+02) | 4.28 (+0.87±0.1) | 19.8 (-0.6±2.7) | 28.6 (+1.3±0.87) | 166 (+24±54) | 1.1 (+0.013±0.015) |
+| mergeableE_0.5 | 5 | 130 (-29±15) | 524 (-18±50) | 2.54e+03 (-3.6e+02±3.2e+02) | 4.03 (+0.61±0.1) | 21.1 (+0.7±3.7) | 27.4 (+0.041±2.2) | 237 (+95±2.2e+02) | 1.09 (+0.0029±0.014) |
+
+### uni: mean (paired Δ vs first ± 95% CI half-width)
+| policy | n | compactions | purged_mb_sum | write_mb_sum | purged_mb_mean | purged_mb_per_slot_s | nonrr_p50_ms | nonrr_p99_ms | read_amp |
+|---|---|---|---|---|---|---|---|---|---|
+| first | 5 | 159 | 552 | 2.88e+03 | 3.48 | 19.1 | 27.9 | 277 | 1.09 |
+| benefit_12115.8 | 5 | 118 (-41±10) | 511 (-41±47) | 2.35e+03 (-5.4e+02±2.1e+02) | 4.34 (+0.86±0.096) | 21.6 (+2.5±4.9) | 28.3 (+0.32±3.2) | 553 (+2.8e+02±8.5e+02) | 1.12 (+0.027±0.015) |
+| mergeableE_0.1 | 5 | 103 (-55±6.5) | 527 (-25±45) | 2.12e+03 (-7.7e+02±1.5e+02) | 5.11 (+1.6±0.16) | 24 (+4.8±4.1) | 27.8 (-0.093±4.6) | 181 (-97±3.4e+02) | 1.13 (+0.041±0.015) |
+| mergeableE_0.3 | 5 | 113 (-45±5.4) | 496 (-56±44) | 2.26e+03 (-6.2e+02±76) | 4.37 (+0.9±0.23) | 20.7 (+1.5±4.5) | 28.4 (+0.44±3.6) | 555 (+2.8e+02±8.1e+02) | 1.1 (+0.0035±0.01) |
+| mergeableE_0.5 | 5 | 121 (-38±14) | 498 (-54±74) | 2.31e+03 (-5.7e+02±2.6e+02) | 4.12 (+0.64±0.22) | 22.5 (+3.4±4.1) | 26.4 (-1.5±3.2) | 536 (+2.6e+02±8.3e+02) | 1.09 (-0.0031±0.0064) |
+
+## E11 (adaptive q=0.1, arrival-rate cutoff 5/s, window totals)
+
+### ctd: mean (paired Δ vs first ± 95% CI half-width)
+| policy | n | compactions | purged_mb_sum | write_mb_sum | purged_mb_mean | purged_mb_per_slot_s | nonrr_p50_ms | nonrr_p99_ms | read_amp |
+|---|---|---|---|---|---|---|---|---|---|
+| first | 10 | 154 | 533 | 2.81e+03 | 3.47 | 21.2 | 26.7 | 268 | 1.08 |
+| adaptE_0.1 | 10 | 120 (-34±7.2) | 565 (+32±20) | 2.46e+03 (-3.6e+02±1.3e+02) | 4.73 (+1.3±0.078) | 22.6 (+1.5±1.3) | 26.9 (+0.13±0.58) | 153 (-1.2e+02±1.6e+02) | 1.1 (+0.019±0.0036) |
+
+### light: mean (paired Δ vs first ± 95% CI half-width)
+| policy | n | compactions | purged_mb_sum | write_mb_sum | purged_mb_mean | purged_mb_per_slot_s | nonrr_p50_ms | nonrr_p99_ms | read_amp |
+|---|---|---|---|---|---|---|---|---|---|
+| first | 5 | 155 | 569 | 2.86e+03 | 3.67 | 28.4 | 28.6 | 77.7 | 1.12 |
+| adaptE_0.1 | 5 | 158 (+2.8±10) | 596 (+27±37) | 2.95e+03 (+87±2e+02) | 3.78 (+0.11±0.046) | 28.9 (+0.49±1.2) | 29 (+0.44±0.97) | 81.4 (+3.7±11) | 1.15 (+0.026±0.012) |
+
+### mod: mean (paired Δ vs first ± 95% CI half-width)
+| policy | n | compactions | purged_mb_sum | write_mb_sum | purged_mb_mean | purged_mb_per_slot_s | nonrr_p50_ms | nonrr_p99_ms | read_amp |
+|---|---|---|---|---|---|---|---|---|---|
+| first | 5 | 137 | 478 | 2.5e+03 | 3.48 | 29.3 | 22.6 | 75 | 1.09 |
+| adaptE_0.1 | 5 | 107 (-31±24) | 542 (+64±70) | 2.15e+03 (-3.6e+02±4.2e+02) | 5.13 (+1.7±0.56) | 37.6 (+8.3±2.4) | 25.4 (+2.8±0.9) | 75.2 (+0.2±4.5) | 1.24 (+0.16±0.017) |
+
+## Hold breakdown (3 first-arrival contended runs, n=469): pause-drain 0 ms; scan 82 ms (51%); flush wait 10 ms (6%); commit 67 ms (42%); resume ~0; tail after scan = 77 ms = 49% of 159 ms hold.
+
+## Simulator, dead 0.03 s (stage_a_sim2.py)
+
+#### contended peak phase: candidate arrivals 48.0/s (qualifying), dead time 0.03 s
+| rule | compactions/s | purged MB/s | MB per slot-s | MB per compaction | slot busy |
+|---|---|---|---|---|---|
+| first-arrival | 5.34 (1.00x) | 18.75 (1.00x) | 25.7 (1.00x) | 3.51 (1.00x) | 0.73 |
+| top 20% | 3.64 (0.68x) | 19.92 (1.06x) | 38.5 (1.49x) | 5.47 (1.56x) | 0.52 |
+| top 30% | 4.14 (0.77x) | 20.74 (1.11x) | 35.2 (1.37x) | 5.01 (1.43x) | 0.59 |
+| top 50% | 4.68 (0.88x) | 20.67 (1.10x) | 31.1 (1.21x) | 4.41 (1.26x) | 0.66 |
+| adaptive top 20% when busy>=50% | 3.87 (0.72x) | 19.73 (1.05x) | 36.0 (1.40x) | 5.09 (1.45x) | 0.55 |
+| adaptive top 30% when busy>=50% | 4.19 (0.78x) | 20.64 (1.10x) | 34.6 (1.35x) | 4.92 (1.40x) | 0.60 |
+| adaptive top 50% when busy>=50% | 4.69 (0.88x) | 20.66 (1.10x) | 31.1 (1.21x) | 4.41 (1.26x) | 0.66 |
+
+#### moderate: candidate arrivals 5.0/s (qualifying), dead time 0.03 s
+| rule | compactions/s | purged MB/s | MB per slot-s | MB per compaction | slot busy |
+|---|---|---|---|---|---|
+| first-arrival | 2.73 (1.00x) | 9.56 (1.00x) | 25.7 (1.00x) | 3.50 (1.00x) | 0.37 |
+| top 20% | 0.86 (0.32x) | 4.70 (0.49x) | 38.3 (1.49x) | 5.45 (1.56x) | 0.12 |
+| top 30% | 1.19 (0.44x) | 5.95 (0.62x) | 35.2 (1.37x) | 5.00 (1.43x) | 0.17 |
+| top 50% | 1.75 (0.64x) | 7.67 (0.80x) | 31.1 (1.21x) | 4.39 (1.25x) | 0.25 |
+| adaptive top 20% when busy>=50% | 2.58 (0.94x) | 9.17 (0.96x) | 26.1 (1.01x) | 3.56 (1.02x) | 0.35 |
+| adaptive top 30% when busy>=50% | 2.59 (0.95x) | 9.23 (0.97x) | 26.2 (1.02x) | 3.57 (1.02x) | 0.35 |
+| adaptive top 50% when busy>=50% | 2.60 (0.95x) | 9.32 (0.97x) | 26.2 (1.02x) | 3.58 (1.02x) | 0.36 |
+
+#### light: candidate arrivals 2.0/s (qualifying), dead time 0.03 s
+| rule | compactions/s | purged MB/s | MB per slot-s | MB per compaction | slot busy |
+|---|---|---|---|---|---|
+| first-arrival | 1.50 (1.00x) | 5.27 (1.00x) | 25.8 (1.00x) | 3.50 (1.00x) | 0.20 |
+| top 20% | 0.38 (0.26x) | 2.09 (0.40x) | 38.4 (1.49x) | 5.44 (1.55x) | 0.05 |
+| top 30% | 0.55 (0.36x) | 2.74 (0.52x) | 35.2 (1.36x) | 5.01 (1.43x) | 0.08 |
+| top 50% | 0.85 (0.57x) | 3.76 (0.71x) | 31.2 (1.21x) | 4.40 (1.26x) | 0.12 |
+| adaptive top 20% when busy>=50% | 1.50 (1.00x) | 5.27 (1.00x) | 25.8 (1.00x) | 3.50 (1.00x) | 0.20 |
+| adaptive top 30% when busy>=50% | 1.50 (1.00x) | 5.27 (1.00x) | 25.8 (1.00x) | 3.50 (1.00x) | 0.20 |
+| adaptive top 50% when busy>=50% | 1.50 (1.00x) | 5.27 (1.00x) | 25.8 (1.00x) | 3.50 (1.00x) | 0.20 |
+
+#### release-sooner upper bound at contended peak: slot time per compaction scaled by f (first-arrival)
+f=1.0: compactions/s 5.34, purged MB/s 18.75
+f=0.75: compactions/s 6.53, purged MB/s 22.95
+f=0.5: compactions/s 8.40, purged MB/s 29.51
+
+## Simulator, q = 1/k (stage_a_sim3.py)
+slot cycle (mean hold + 0.03 s dead) = 0.166 s
+
+#### qualifying arrivals 48.0/s (k = 8.0 candidates per slot cycle)
+| rule | compactions/s | purged MB/s | MB per slot-s | MB per compaction |
+|---|---|---|---|---|
+| first-arrival | 5.34 (1.00x) | 18.74 (1.00x) | 25.7 (1.00x) | 3.51 (1.00x) |
+| top 10% always | 2.62 (0.49x) | 16.10 (0.86x) | 41.6 (1.62x) | 6.15 (1.75x) |
+| top 10% if arrivals>=10/s | 2.62 (0.49x) | 16.10 (0.86x) | 41.6 (1.62x) | 6.15 (1.75x) |
+| q = 1/k | 2.94 (0.55x) | 17.42 (0.93x) | 40.6 (1.58x) | 5.92 (1.69x) |
+
+#### qualifying arrivals 20.0/s (k = 3.3 candidates per slot cycle)
+| rule | compactions/s | purged MB/s | MB per slot-s | MB per compaction |
+|---|---|---|---|---|
+| first-arrival | 4.64 (1.00x) | 16.19 (1.00x) | 25.8 (1.00x) | 3.49 (1.00x) |
+| top 10% always | 1.49 (0.32x) | 9.15 (0.57x) | 41.5 (1.61x) | 6.14 (1.76x) |
+| top 10% if arrivals>=10/s | 1.49 (0.32x) | 9.15 (0.57x) | 41.5 (1.61x) | 6.14 (1.76x) |
+| q = 1/k | 2.96 (0.64x) | 14.76 (0.91x) | 35.2 (1.36x) | 4.98 (1.43x) |
+
+#### qualifying arrivals 10.0/s (k = 1.7 candidates per slot cycle)
+| rule | compactions/s | purged MB/s | MB per slot-s | MB per compaction |
+|---|---|---|---|---|
+| first-arrival | 3.76 (1.00x) | 13.14 (1.00x) | 25.7 (1.00x) | 3.50 (1.00x) |
+| top 10% always | 0.86 (0.23x) | 5.26 (0.40x) | 41.5 (1.61x) | 6.12 (1.75x) |
+| top 10% if arrivals>=10/s | 2.21 (0.59x) | 8.91 (0.68x) | 29.2 (1.13x) | 4.04 (1.15x) |
+| q = 1/k | 2.97 (0.79x) | 12.33 (0.94x) | 29.7 (1.16x) | 4.15 (1.19x) |
+
+#### qualifying arrivals 5.0/s (k = 0.8 candidates per slot cycle)
+| rule | compactions/s | purged MB/s | MB per slot-s | MB per compaction |
+|---|---|---|---|---|
+| first-arrival | 2.75 (1.00x) | 9.64 (1.00x) | 25.7 (1.00x) | 3.50 (1.00x) |
+| top 10% always | 0.47 (0.17x) | 2.89 (0.30x) | 41.1 (1.60x) | 6.10 (1.74x) |
+| top 10% if arrivals>=10/s | 2.75 (1.00x) | 9.63 (1.00x) | 25.7 (1.00x) | 3.50 (1.00x) |
+| q = 1/k | 2.71 (0.98x) | 9.58 (0.99x) | 25.9 (1.01x) | 3.54 (1.01x) |
+
+#### qualifying arrivals 2.0/s (k = 0.3 candidates per slot cycle)
+| rule | compactions/s | purged MB/s | MB per slot-s | MB per compaction |
+|---|---|---|---|---|
+| first-arrival | 1.51 (1.00x) | 5.30 (1.00x) | 25.9 (1.00x) | 3.51 (1.00x) |
+| top 10% always | 0.21 (0.14x) | 1.26 (0.24x) | 40.7 (1.57x) | 6.02 (1.71x) |
+| top 10% if arrivals>=10/s | 1.51 (1.00x) | 5.30 (1.00x) | 25.9 (1.00x) | 3.51 (1.00x) |
+| q = 1/k | 1.51 (1.00x) | 5.30 (1.00x) | 25.9 (1.00x) | 3.51 (1.00x) |
+
+Full running log: .claude/worktrees/rr-single-slot/RESULTS.md (870+ lines); data in .claude/worktrees/rr-single-slot/logs/{e9,e10,e11}.
+
+## E13–E15, lock change, multi-slot, pause removal (2026-12-13/14; worktree rr-single-slot, branch rr-single-slot) — appended summary
+All runs: contended (32 clients x 128 q/s, 4 writers), first-arrival unless stated, 240 s, seeds 191-195, paired differences, 95 % CI (t(4)=2.776). The tree is pre-aged: all RangeReduce activity happens in the first ~70 s (an aged-tree clean-up), so these results do not describe steady state.
+
+| question | result |
+|---|---|
+| Version A vs B (early release) | A: admitted median -85 ms, same work. B: hold -29 %, but no more cleaning and admitted median +39 ms. |
+| 1/k, 1 slot | -26 to -28 % compactions, -17 to -22 % RR write, same cleaning (A and B, replicated). |
+| Lock change (--rr_unlocked_sync) | B: pause wait 30 -> 0 ms but admitted median +19.5 +/- 9.3 ms, writer stopped +3.6 s; A: nothing. Not enabled. Stall test: stalls occur inside paused windows; flag does not change them. |
+| 2 slots vs 1 (plain, pause kept) | t90 -9.7 +/- 2.8 s (-24 %), same work; hold +40 ms, admitted median +48 ms; other queries read 3 % fewer entries in the first 60 s. A, B: t90 -6.3 / -5.6 s. Writer stalls inconclusive (+1.4 +/- 1.6 s). |
+| 3 and 4 slots | No demonstrable gain over 2 (t90 -3.3 +/- 7.0, -5.3 +/- 7.1 s); extent-overlap refusals 427 -> 545 -> 603; stress-tested only, not crash-tested. |
+| Pause removal (--rr_no_pause), 1 slot | Pause wait 6 ms -> 0 (plain, A); same work and clean-up speed; A admitted p99 -124 +/- 50 ms; B writer stopped -1.2 +/- 0.7 s. B's acquire wait stayed ~25 ms (unexplained). With 2 slots: same t90. |
+| 1/k at 2 slots | -23 % compactions, -16 % RR write, admitted median -50 +/- 33 ms, but t90 +6.0 +/- 4.3 s (gives back more than half of the second slot's gain). |
+
+Full log: .claude/worktrees/rr-single-slot/RESULTS.md (entries 2026-12-12 to 2026-12-14); write-up draft: WRITEUP_E9_E15_2026-12-13.md in the same worktree.
+<!-- APPENDIX-BEGIN (generated by scripts/eval/gen_appendix.py) -->
+
+# Appendix A: full running log (worktree rr-single-slot, RESULTS.md, verbatim)
+
 # Results
 
 All experiment results (E0–E10) for the single-slot admission project go here; plan in [PROPOSAL.md](PROPOSAL.md). Each section: setup (hardware, build, options), table, notes on deviations from the paper.
@@ -1297,15 +2006,924 @@ Optional extra runs (5 more seeds plain 1 vs 2 slots for the writer-stall questi
 ## 2026-12-14 04:29 — Writer-stall question: 5 more seeds (196-200) of plain 1 vs 2 slots, pause kept (chain36, logs/w; predictions logged before the runs)
 Same settings as M2 (bin-k, contended, first-arrival, 240 s, sampler on); analysis pools with seeds 191-195 for 10 pairs, t(9)=2.262. Question: is the +1.4 +/- 1.6 s writer stopped time (2 slots - 1 slot) real? Prediction: at 10 pairs the mean stays positive (about +1 s) with a CI that either excludes 0 (real cost) or still includes it; no prediction on which, since one seed (195-type outliers) dominated earlier runs. Also running in parallel (read-only, no compiles or runs): an investigation of B's remaining ~25 ms acquire wait under --rr_no_pause, and a push of the main RESULTS.md to the private remote.
 
-## 2026-12-14 04:30 — B's remaining ~25 ms "pause_ms" with --rr_no_pause: read-only investigation by a subagent (code + existing traces; no runs). Mechanism INFERRED from code and trace correlation, not directly measured
-Finding: it is not a pause. pause_ms is now - rr_hold_start_ (arena_wrapped_db_iter.cc:725-727; rr_hold_start_ set at slot acquire, db_impl.h:665), so it covers everything from slot acquire to the end of the no_pause branch. In B with no_pause two calls in that window take the DB mutex: RRCapturePendingOutputs (arena_wrapped_db_iter.cc:690) and RRReserveInputs (:709/:1310). An earlier B commit holds mutex_ across finish/flush/sync/close of its outputs (db_impl_compaction_flush_range.cc:880, skipped only with --rr_unlocked_sync 1; the Bp1 runs used the default 0). B releases the slot early, so the next query acquires while the previous commit still holds the mutex. Plain and A keep the slot until the commit ends, so they never see it. No wait on rr_inflight_ranges_ or the commit ticket sits in this window (RRWaitCommitTurn is only in the commit thread; TryAcquireRRSlot is non-blocking).
-Evidence (Bp1, 1,109 compactions): pause_ms bimodal: median 0.13 ms, 51 % < 1 ms, 46 % > 10 ms, 22 % > 50 ms, p90 75 ms, max 193 ms. Mean pause_ms by how long the previous commit was still pending at acquire (estimate prev.sched_s + prev.commit_ms/1000 - cur.sched_s, assumes sched_s = acquire time): already finished 0-7 ms; pending 0-50 ms 17 ms; 50-150 ms 49 ms; 150-300 ms 86 ms; > 300 ms 95 ms. 445 of 508 compactions with pause_ms > 10 ms had a pending previous commit. Ap1 and Sp1: every compaction <= 0.3 ms. reserve_fails ~20 per run, so reserve retries do not explain it. Consistent with the lock-change result (B pause wait 30.5 -> 0 ms with --rr_unlocked_sync 1).
-Proposed, NOT applied: (1) test: rerun Bp1 with --rr_unlocked_sync 1; pause_ms should fall sharply; (2) default rr_unlocked_sync to 1 whenever rr_early_release is set (but the lock change made B's writer stalls worse in the 5-seed measurement, so this needs its own check); (3) take RRCapturePendingOutputs and RRReserveInputs under one mutex acquisition; (4) rename the column for B ("acquire-to-reserved latency") or split it into mutex wait and reserve time.
-Consequence for the write-up: the M1 statement "B's pause wait is not removed" should read "B's acquire still waits about 25 ms, on the DB mutex held by the previous commit, not on the pause".
 
-## 2026-12-14 04:32 — Plan (Lacey): test the proposed fix for B's ~25 ms acquire wait — B + --rr_no_pause + --rr_unlocked_sync (chain37, after the extra-seed runs; predictions logged before any run)
-Test (no code change; the flag exists in bin-p): arms Bp1 (B, pause removal, lock kept) vs Bp1u (same + --rr_unlocked_sync 1), seeds 191-195, interleaved, 10 runs, logs/x; paired on - off, t(4)=2.776. Gates first (this combination was never gated): stress, malloc-debug stress, delete tests, crash sweep (RR_EARLY_RELEASE RR_NO_PAUSE RR_UNLOCKED_SYNC; 1 slot), after chain36 so no gate overlaps a timed run.
-Predictions: trace pause_ms (acquire wait) falls from ~25 ms to under 5 ms (mechanism: the previous commit's sync no longer holds the mutex); slot hold up by +10-30 ms and commit time up (the earlier lock-change result: sync inside commit 63 -> 88 ms); admitted median no better, possibly worse (+0-20 ms, as in the lock-change measurement); writer stopped time up again (the earlier lock-change result was +3.6 s for B) -- the stall effect is what decides whether this is worth keeping; whole-run work unchanged. If pause_ms does not fall, the mutex explanation is wrong. The code-level fix (one mutex acquisition for RRCapturePendingOutputs + RRReserveInputs) is NOT done: only worth building if this test confirms the cause and the stalls are acceptable.
+# Appendix B: raw per-run metrics (one row per run; rr_metrics.py metrics.csv plus trace-derived columns)
+
+Columns: all columns of metrics.csv (window metrics unless named *_all; compactions_all/purged_mb_sum_all/write_mb_sum_all are whole-run totals incl. warm-up) plus t50_s/t90_s (sched time by which 50/90 % of all compactions had started), pause_ms (mean per compaction), range_rejects/busy_rejects/max_active (admission counters from report.txt).
+
+
+## B.m: chain28: 1 vs 2 slots, versions A and B, pause kept (bin-k)  (logs/m, 32 runs)
+
+| run | threads | writers | offered_qps | qps | rate_ratio | rate_flag | offered_wps | wps | wrate_ratio | wrate_flag | wr_p99_ms | stopped_ms | delayed_ms | stall_frac | max_imm | max_l0 | disk_peak_gb | rr_ran | busy | declines | compactions_total | compactions | compactions_all | purged_mb_sum_all | write_mb_sum_all | comp_per_s | slot_util | contention | cand_per_adm | purged_mb_per_slot_s | purged_mb_mean | purged_mb_sum | purged_entries_mean | write_mb_sum | hold_ms_mean | hold_ms_p99 | read_amp | adm_frac | adm_p50_ms | admitted_lat_p99_ms | nonrr_p50_ms | nonrr_p99_ms | overlap_lat_p99_ms | nonoverlap_lat_p99_ms | p99_ms | debt_gb | sa | t50_s | t90_s | pause_ms | range_rejects | busy_rejects | max_active |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| A1_120206 | 1 | 0 | 2 | 1.8 | 0.9 |  | 0 | 0 | nan |  | nan | 333.7 | 0 | 0.005562 | 0 | 0 | 0 | 94 | 0 | 15 | 94 | 94 | 94 | 11.61 | 28 | 1.567 | 0.1115 | 0 | 1 | 1.735 | 0.1235 | 11.61 | 936.9 | 28 | 71.19 | 112.6 | 1.02 | 0.8624 | 83.15 | 154.4 | 11.08 | 43.08 | nan | 43.08 | 155.2 | 0.3104 | 0.02994 |  |  |  |  |  |  |
+| A1_120624 | 1 | 0 | 2 | 1.8 | 0.9 |  | 0 | 0 | nan |  | nan | 377.5 | 0 | 0.006292 | 0 | 0 | 0 | 94 | 0 | 15 | 94 | 94 | 94 | 11.61 | 28 | 1.567 | 0.1196 | 0 | 1 | 1.618 | 0.1235 | 11.61 | 936.9 | 28 | 76.33 | 116.1 | 1.02 | 0.8624 | 91.38 | 165 | 16.34 | 44.7 | nan | 44.7 | 167.8 | 0.3104 | 0.02994 |  |  |  |  |  |  |
+| A1_121042 | 1 | 0 | 2 | 1.8 | 0.9 |  | 0 | 0 | nan |  | nan | 232.7 | 0 | 0.003878 | 0 | 0 | 0 | 94 | 0 | 15 | 94 | 94 | 94 | 11.61 | 28 | 1.567 | 0.09871 | 0 | 1 | 1.961 | 0.1235 | 11.61 | 936.9 | 28 | 63.01 | 137.5 | 1.02 | 0.8624 | 71.06 | 178.2 | 8.802 | 30.3 | nan | 30.3 | 180.4 | 0.3104 | 0.02994 |  |  |  |  |  |  |
+| A2_120206 | 1 | 0 | 2 | 1.8 | 0.9 |  | 0 | 0 | nan |  | nan | 306.2 | 0 | 0.005103 | 0 | 0 | 0 | 94 | 0 | 15 | 94 | 94 | 94 | 11.61 | 28 | 1.567 | 0.1239 | 0 | 1 | 1.563 | 0.1235 | 11.61 | 936.9 | 28 | 79.06 | 126.6 | 1.02 | 0.8624 | 91.36 | 235 | 15.21 | 41.88 | nan | 41.88 | 230.7 | 0.3104 | 0.02994 |  |  |  |  |  |  |
+| A2_120624 | 1 | 0 | 2 | 1.8 | 0.9 |  | 0 | 0 | nan |  | nan | 347.6 | 0 | 0.005793 | 0 | 0 | 0 | 94 | 0 | 15 | 94 | 94 | 94 | 11.61 | 28 | 1.567 | 0.1187 | 0 | 1 | 1.631 | 0.1235 | 11.61 | 936.9 | 28 | 75.75 | 115.5 | 1.02 | 0.8624 | 86.91 | 167 | 14.68 | 37.61 | nan | 37.61 | 167.8 | 0.3104 | 0.02994 |  |  |  |  |  |  |
+| A2_121042 | 1 | 0 | 2 | 1.8 | 0.9 |  | 0 | 0 | nan |  | nan | 250 | 0 | 0.004167 | 0 | 0 | 0 | 94 | 0 | 15 | 94 | 94 | 94 | 11.61 | 28 | 1.567 | 0.1063 | 0 | 1 | 1.821 | 0.1235 | 11.61 | 936.9 | 28 | 67.86 | 104.3 | 1.02 | 0.8624 | 74 | 149.2 | 11.11 | 32.22 | nan | 32.22 | 151 | 0.3104 | 0.02994 |  |  |  |  |  |  |
+| B1_120206 | 1 | 0 | 2 | 1.8 | 0.9 |  | 0 | 0 | nan |  | nan | 292.8 | 0 | 0.00488 | 0 | 0 | 0 | 94 | 0 | 15 | 94 | 94 | 94 | 11.61 | 28 | 1.567 | 0.1184 | 0 | 1 | 1.635 | 0.1235 | 11.61 | 936.9 | 28 | 75.58 | 116.9 | 1.02 | 0.8624 | 87.58 | 147.7 | 14.28 | 51.39 | nan | 51.39 | 146.8 | 0.3104 | 0.02994 |  |  |  |  |  |  |
+| B1_120624 | 1 | 0 | 2 | 1.8 | 0.9 |  | 0 | 0 | nan |  | nan | 309.7 | 0 | 0.005162 | 0 | 0 | 0 | 94 | 0 | 15 | 94 | 94 | 94 | 11.61 | 28 | 1.567 | 0.1188 | 0 | 1 | 1.629 | 0.1235 | 11.61 | 936.9 | 28 | 75.85 | 120.3 | 1.02 | 0.8624 | 91.3 | 161.4 | 17.72 | 52.05 | nan | 52.05 | 163.6 | 0.3104 | 0.02994 |  |  |  |  |  |  |
+| B1_121042 | 1 | 0 | 2 | 1.8 | 0.9 |  | 0 | 0 | nan |  | nan | 211.3 | 0 | 0.003522 | 0 | 0 | 0 | 94 | 0 | 15 | 94 | 94 | 94 | 11.61 | 28 | 1.567 | 0.09277 | 0 | 1 | 2.086 | 0.1235 | 11.61 | 936.9 | 28 | 59.21 | 95.13 | 1.02 | 0.8624 | 68.5 | 117.3 | 9.207 | 45.17 | nan | 45.17 | 117.4 | 0.3104 | 0.02994 |  |  |  |  |  |  |
+| B2_120206 | 1 | 0 | 2 | 1.8 | 0.9 |  | 0 | 0 | nan |  | nan | 346.2 | 0 | 0.00577 | 0 | 0 | 0 | 94 | 0 | 15 | 94 | 94 | 94 | 11.61 | 28 | 1.567 | 0.1209 | 0 | 1 | 1.601 | 0.1235 | 11.61 | 936.9 | 28 | 77.15 | 142.3 | 1.02 | 0.8624 | 88.53 | 170.3 | 12.88 | 41.84 | nan | 41.84 | 172 | 0.3104 | 0.02994 |  |  |  |  |  |  |
+| B2_120624 | 1 | 0 | 2 | 1.8 | 0.9 |  | 0 | 0 | nan |  | nan | 316.7 | 0 | 0.005278 | 0 | 0 | 0 | 94 | 0 | 15 | 94 | 94 | 94 | 11.61 | 28 | 1.567 | 0.1167 | 0 | 1 | 1.659 | 0.1235 | 11.61 | 936.9 | 28 | 74.47 | 117.7 | 1.02 | 0.8624 | 86.88 | 157.4 | 12.33 | 29.57 | nan | 29.57 | 159.4 | 0.3104 | 0.02994 |  |  |  |  |  |  |
+| B2_121042 | 1 | 0 | 2 | 1.8 | 0.9 |  | 0 | 0 | nan |  | nan | 326.1 | 0 | 0.005435 | 0 | 0 | 0 | 94 | 0 | 15 | 94 | 94 | 94 | 11.61 | 28 | 1.567 | 0.09779 | 0 | 1 | 1.979 | 0.1235 | 11.61 | 936.9 | 28 | 62.42 | 104.2 | 1.02 | 0.8624 | 72.31 | 139.9 | 8.676 | 32.49 | nan | 32.49 | 142.6 | 0.3104 | 0.02994 |  |  |  |  |  |  |
+| ctd_A1_s191 | 32 | 4 | 128 | 126.8 | 0.9906 |  | 2500 | 2498 | 0.9992 |  | 155.2 | 5777 | 0 | 0.02407 | 1 | 0 | 4 | 123 | 1081 | 30829 | nan | 123 | 211 | 806.1 | 3820 | 0.5125 | 0.06846 | nan | nan | 27.02 | 3.61 | 444 | 2.83e+04 | 2273 | 133.6 | 246.8 | 1.082 | 0.004038 | 70.58 | 135.5 | 22.9 | 71.17 | 124.7 | 63.59 | 75.5 | 5.513 | 1.148 | 17.77 | 33.8 | 0.0003886 | 213 | 1081 | 1 |
+| ctd_A1_s192 | 32 | 4 | 128 | 128.3 | 1.002 |  | 2500 | 2500 | 0.9998 |  | 167.8 | 5852 | 0 | 0.02438 | 1 | 0 | 4 | 143 | 1319 | 30909 | nan | 143 | 215 | 814.6 | 3867 | 0.5958 | 0.09098 | nan | nan | 24.1 | 3.681 | 526.3 | 2.885e+04 | 2621 | 152.7 | 345.9 | 1.081 | 0.004643 | 72.51 | 272.7 | 22.8 | 104.1 | 152.2 | 89.97 | 107 | 5.37 | 1.143 | 21.44 | 39.68 | 0.0002 | 236 | 1319 | 1 |
+| ctd_A1_s193 | 32 | 4 | 128 | 127.8 | 0.9984 |  | 2500 | 2498 | 0.9991 |  | 176.2 | 6176 | 0 | 0.02573 | 1 | 0 | 4 | 159 | 1430 | 30645 | nan | 159 | 225 | 826.2 | 4049 | 0.6625 | 0.1062 | nan | nan | 22 | 3.528 | 560.9 | 2.766e+04 | 2828 | 160.3 | 293.6 | 1.078 | 0.005178 | 78.21 | 246.3 | 23.88 | 109.8 | 161.5 | 88.05 | 115.3 | 5.275 | 1.137 | 23.93 | 42.13 | 0.0002133 | 276 | 1430 | 1 |
+| ctd_A1_s194 | 32 | 4 | 128 | 126.9 | 0.9914 |  | 2500 | 2498 | 0.999 |  | 163.6 | 5972 | 0 | 0.02488 | 1 | 0 | 4 | 137 | 1106 | 30883 | nan | 137 | 217 | 820.2 | 3873 | 0.5708 | 0.07586 | nan | nan | 25.43 | 3.379 | 462.9 | 2.649e+04 | 2440 | 132.9 | 313.8 | 1.074 | 0.004493 | 70.47 | 201.7 | 23 | 74.17 | 106.5 | 68.71 | 79.69 | 5.308 | 1.14 | 19.14 | 34.17 | 0.0001659 | 214 | 1106 | 1 |
+| ctd_A1_s195 | 32 | 4 | 128 | 127.5 | 0.9961 |  | 2500 | 2498 | 0.9992 |  | 163.6 | 5915 | 0 | 0.02465 | 1 | 0 | 4 | 145 | 1284 | 30716 | nan | 145 | 213 | 813.5 | 3846 | 0.6042 | 0.08948 | nan | nan | 23.72 | 3.512 | 509.3 | 2.754e+04 | 2585 | 148.1 | 309.9 | 1.08 | 0.004735 | 75.77 | 248 | 23.44 | 85.84 | 150 | 68.61 | 90.18 | 5.398 | 1.144 | 21.44 | 37.89 | 0.0003005 | 283 | 1284 | 1 |
+| ctd_A2_s191 | 32 | 4 | 128 | 126.8 | 0.9906 |  | 2500 | 2498 | 0.999 |  | 4832 | 1.098e+04 | 0 | 0.04575 | 1 | 0 | 4 | 135 | 750 | 30870 | nan | 135 | 222 | 820.9 | 3903 | 0.5625 | 0.1034 | nan | nan | 18.1 | 3.328 | 449.2 | 2.609e+04 | 2307 | 183.8 | 371.6 | 1.07 | 0.004432 | 122.3 | 295.4 | 21.35 | 94.52 | 189 | 60.35 | 107 | 5.44 | 1.14 | 17.63 | 30.03 | 6.616 | 492 | 750 | 2 |
+| ctd_A2_s192 | 32 | 4 | 128 | 128.3 | 1.002 |  | 2500 | 2500 | 0.9999 |  | 570.4 | 7076 | 0 | 0.02948 | 1 | 0 | 4 | 109 | 681 | 31447 | nan | 109 | 214 | 814.9 | 3898 | 0.4542 | 0.09036 | nan | nan | 16.33 | 3.249 | 354.2 | 2.547e+04 | 2062 | 199 | 452.1 | 1.07 | 0.003539 | 113.2 | 285 | 23.09 | 138.8 | 190.5 | 115.8 | 159.4 | 5.431 | 1.143 | 15.25 | 27.77 | 4.901 | 337 | 681 | 2 |
+| ctd_A2_s193 | 32 | 4 | 128 | 127.8 | 0.9984 |  | 2500 | 2498 | 0.9992 |  | 209.7 | 6846 | 0 | 0.02853 | 1 | 0 | 4 | 142 | 888 | 30929 | nan | 142 | 226 | 829.3 | 4213 | 0.5917 | 0.1429 | nan | nan | 14.51 | 3.505 | 497.7 | 2.748e+04 | 2641 | 241.6 | 498.1 | 1.069 | 0.004624 | 155.5 | 387.5 | 22.97 | 154.2 | 258.3 | 88.55 | 167.8 | 5.194 | 1.135 | 19.49 | 35.28 | 3.153 | 533 | 888 | 2 |
+| ctd_A2_s194 | 32 | 4 | 128 | 126.9 | 0.9914 |  | 2500 | 2498 | 0.9992 |  | 318.8 | 7781 | 0 | 0.03242 | 1 | 0 | 4 | 135 | 793 | 30966 | nan | 135 | 225 | 825.8 | 4002 | 0.5625 | 0.1185 | nan | nan | 15.53 | 3.272 | 441.7 | 2.565e+04 | 2418 | 210.6 | 453.7 | 1.068 | 0.004428 | 118.1 | 381.6 | 23.61 | 103 | 219.6 | 66.72 | 115.3 | 5.271 | 1.137 | 17.96 | 32.3 | 3.508 | 436 | 793 | 2 |
+| ctd_A2_s195 | 32 | 4 | 128 | 127.5 | 0.9961 |  | 2500 | 2498 | 0.999 |  | 201.3 | 6020 | 0 | 0.02508 | 1 | 0 | 4 | 132 | 772 | 31046 | nan | 132 | 225 | 821.9 | 4036 | 0.55 | 0.1037 | nan | nan | 17.79 | 3.354 | 442.7 | 2.629e+04 | 2392 | 188.5 | 564.1 | 1.072 | 0.004311 | 108.1 | 394.2 | 20.5 | 87.7 | 238.2 | 58.14 | 96.47 | 5.309 | 1.139 | 17.6 | 30.8 | 2.946 | 453 | 772 | 2 |
+| ctd_B1_s191 | 32 | 4 | 128 | 126.8 | 0.9906 |  | 2500 | 2498 | 0.9992 |  | 205.5 | 6589 | 0 | 0.02746 | 1 | 0 | 4 | 134 | 1058 | 30854 | nan | 134 | 224 | 816.9 | 4030 | 0.5583 | 0.05082 | nan | nan | 37.23 | 3.388 | 454.1 | 2.656e+04 | 2498 | 91.01 | 230.2 | 1.075 | 0.0044 | 95.86 | 220.3 | 19.85 | 86.46 | 141.5 | 69.88 | 96.47 | 5.293 | 1.142 | 18.13 | 32.48 | 22.12 | 198 | 1058 | 1 |
+| ctd_B1_s192 | 32 | 4 | 128 | 128.2 | 1.002 |  | 2500 | 2498 | 0.9991 |  | 159.4 | 5938 | 0 | 0.02474 | 1 | 0 | 4 | 130 | 1009 | 31268 | nan | 130 | 219 | 821.1 | 3956 | 0.5417 | 0.04736 | nan | nan | 39.5 | 3.453 | 448.9 | 2.708e+04 | 2332 | 87.43 | 236.6 | 1.07 | 0.004221 | 83.69 | 255.6 | 20.06 | 68.13 | 125.5 | 54.52 | 75.5 | 5.358 | 1.14 | 18.28 | 31.87 | 21.51 | 183 | 1009 | 1 |
+| ctd_B1_s193 | 32 | 4 | 128 | 127.9 | 0.9992 |  | 2500 | 2500 | 0.9999 |  | 255.9 | 6859 | 0 | 0.02858 | 1 | 0 | 4 | 139 | 1084 | 31001 | nan | 139 | 221 | 821 | 3964 | 0.5792 | 0.06009 | nan | nan | 33.29 | 3.454 | 480.1 | 2.708e+04 | 2551 | 103.7 | 235 | 1.073 | 0.004527 | 102.9 | 316.6 | 22.67 | 102.3 | 163.7 | 72.65 | 113.2 | 5.299 | 1.14 | 19.29 | 36.76 | 29.12 | 270 | 1084 | 1 |
+| ctd_B1_s194 | 32 | 4 | 128 | 127 | 0.9922 |  | 2500 | 2500 | 0.9998 |  | 176.2 | 5965 | 0 | 0.02485 | 1 | 0 | 4 | 119 | 949 | 31048 | nan | 119 | 213 | 807.9 | 3842 | 0.4958 | 0.0447 | nan | nan | 37.73 | 3.402 | 404.8 | 2.667e+04 | 2154 | 90.15 | 285.5 | 1.077 | 0.003903 | 88.69 | 293.6 | 23.14 | 71.36 | 123.9 | 60.47 | 77.59 | 5.603 | 1.147 | 16.92 | 30.29 | 21.89 | 210 | 949 | 1 |
+| ctd_B1_s195 | 32 | 4 | 128 | 127.5 | 0.9961 |  | 2500 | 2498 | 0.999 |  | 276.8 | 7711 | 0 | 0.03213 | 1 | 0 | 4 | 151 | 1285 | 30700 | nan | 151 | 232 | 823.3 | 4175 | 0.6292 | 0.07619 | nan | nan | 26.38 | 3.195 | 482.4 | 2.505e+04 | 2737 | 121.1 | 315.3 | 1.078 | 0.004931 | 113 | 340.2 | 23.85 | 110.4 | 179.2 | 71.96 | 121.6 | 5.18 | 1.139 | 22.05 | 39.39 | 29.07 | 279 | 1285 | 1 |
+| ctd_B2_s191 | 32 | 4 | 128 | 126.8 | 0.9906 |  | 2500 | 2498 | 0.9992 |  | 213.9 | 6770 | 0 | 0.02821 | 1 | 0 | 4 | 105 | 666 | 31114 | nan | 105 | 217 | 814.1 | 3875 | 0.4375 | 0.05388 | nan | nan | 27.95 | 3.442 | 361.5 | 2.699e+04 | 1879 | 123.2 | 283.9 | 1.072 | 0.003447 | 123.5 | 351.6 | 20.07 | 68.25 | 182.6 | 49.65 | 77.59 | 5.47 | 1.144 | 14.79 | 25.1 | 24.68 | 337 | 666 | 2 |
+| ctd_B2_s192 | 32 | 4 | 128 | 128.2 | 1.002 |  | 2500 | 2498 | 0.999 |  | 163.6 | 6102 | 0 | 0.02542 | 1 | 0 | 4 | 101 | 630 | 31519 | nan | 101 | 224 | 816 | 3936 | 0.4208 | 0.04896 | nan | nan | 27.64 | 3.215 | 324.7 | 2.52e+04 | 1795 | 116.3 | 288.9 | 1.068 | 0.003279 | 103.2 | 288.6 | 20.62 | 61.84 | 140 | 52.79 | 69.21 | 5.447 | 1.143 | 13.89 | 24.47 | 19.06 | 306 | 630 | 2 |
+| ctd_B2_s193 | 32 | 4 | 128 | 127.8 | 0.9984 |  | 2500 | 2498 | 0.9992 |  | 188.7 | 6494 | 0 | 0.02706 | 2 | 0 | 4 | 124 | 757 | 31226 | nan | 124 | 225 | 816.1 | 4016 | 0.5167 | 0.08281 | nan | nan | 21.16 | 3.392 | 420.6 | 2.659e+04 | 2280 | 160.3 | 374.8 | 1.072 | 0.004038 | 155.8 | 378.3 | 25.05 | 122.5 | 286.7 | 75.89 | 138.4 | 5.377 | 1.142 | 16.71 | 29.53 | 22.2 | 368 | 757 | 2 |
+| ctd_B2_s194 | 32 | 4 | 128 | 127 | 0.9922 |  | 2500 | 2500 | 0.9998 |  | 939.5 | 7989 | 0 | 0.03329 | 2 | 0 | 4 | 129 | 779 | 31039 | nan | 129 | 217 | 811.8 | 3908 | 0.5375 | 0.08025 | nan | nan | 22.5 | 3.359 | 433.4 | 2.634e+04 | 2316 | 149.3 | 325.6 | 1.074 | 0.004231 | 147.1 | 368.8 | 23.33 | 105.9 | 238.6 | 69.19 | 119.5 | 5.474 | 1.145 | 17.42 | 29.16 | 25.51 | 385 | 779 | 2 |
+| ctd_B2_s195 | 32 | 4 | 128 | 127.5 | 0.9961 |  | 2500 | 2498 | 0.9991 |  | 4563 | 1.259e+04 | 0 | 0.05245 | 2 | 0 | 4 | 149 | 961 | 30813 | nan | 149 | 229 | 820.6 | 4109 | 0.6208 | 0.1272 | nan | nan | 16.74 | 3.43 | 511.1 | 2.689e+04 | 2670 | 204.9 | 485.6 | 1.074 | 0.004866 | 211 | 805.1 | 25.02 | 149.5 | 411.1 | 64.26 | 176.2 | 5.359 | 1.14 | 20.31 | 34.39 | 29.49 | 493 | 961 | 2 |
+
+## B.s2: M2: plain 1 vs 2 slots, pause kept (bin-k)  (logs/s2, 10 runs)
+
+| run | threads | writers | offered_qps | qps | rate_ratio | rate_flag | offered_wps | wps | wrate_ratio | wrate_flag | wr_p99_ms | stopped_ms | delayed_ms | stall_frac | max_imm | max_l0 | disk_peak_gb | rr_ran | busy | declines | compactions_total | compactions | compactions_all | purged_mb_sum_all | write_mb_sum_all | comp_per_s | slot_util | contention | cand_per_adm | purged_mb_per_slot_s | purged_mb_mean | purged_mb_sum | purged_entries_mean | write_mb_sum | hold_ms_mean | hold_ms_p99 | read_amp | adm_frac | adm_p50_ms | admitted_lat_p99_ms | nonrr_p50_ms | nonrr_p99_ms | overlap_lat_p99_ms | nonoverlap_lat_p99_ms | p99_ms | debt_gb | sa | t50_s | t90_s | pause_ms | range_rejects | busy_rejects | max_active |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| ctd_Sk1_s191 | 32 | 4 | 128 | 126.8 | 0.9906 |  | 2500 | 2498 | 0.999 |  | 226.5 | 7198 | 0 | 0.02999 | 1 | 0 | 4 | 147 | 1297 | 30570 | nan | 147 | 222 | 825.8 | 4023 | 0.6125 | 0.09392 | nan | nan | 22.76 | 3.491 | 513.1 | 2.737e+04 | 2679 | 153.3 | 369.9 | 1.073 | 0.004826 | 158.6 | 406.6 | 25.01 | 119.6 | 165.9 | 84.99 | 142.6 | 5.268 | 1.137 | 21.52 | 39.54 | 0.0001216 | 245 | 1297 | 1 |
+| ctd_Sk1_s192 | 32 | 4 | 128 | 128.3 | 1.002 |  | 2500 | 2499 | 0.9997 |  | 180.4 | 6228 | 0 | 0.02595 | 1 | 0 | 4 | 146 | 1311 | 30889 | nan | 146 | 213 | 814.1 | 3827 | 0.6083 | 0.09987 | nan | nan | 22.39 | 3.676 | 536.7 | 2.882e+04 | 2587 | 164.2 | 326.6 | 1.081 | 0.00474 | 167.6 | 484.1 | 26.05 | 141.9 | 221.3 | 101 | 167.8 | 5.361 | 1.144 | 22.34 | 39.63 | 6.573e-05 | 266 | 1311 | 1 |
+| ctd_Sk1_s193 | 32 | 4 | 128 | 127.8 | 0.9984 |  | 2500 | 2498 | 0.999 |  | 188.7 | 6454 | 0 | 0.02689 | 1 | 0 | 4 | 148 | 1285 | 30770 | nan | 148 | 221 | 820.5 | 4003 | 0.6167 | 0.1045 | nan | nan | 20.63 | 3.494 | 517.1 | 2.739e+04 | 2681 | 169.4 | 355.9 | 1.078 | 0.00482 | 176.7 | 461.6 | 26.47 | 129.2 | 193.9 | 91.82 | 151 | 5.213 | 1.14 | 22.91 | 41.61 | 0.0001629 | 300 | 1285 | 1 |
+| ctd_Sk1_s194 | 32 | 4 | 128 | 127 | 0.9922 |  | 2500 | 2499 | 0.9997 |  | 205.5 | 6435 | 0 | 0.02681 | 1 | 0 | 4 | 151 | 1469 | 30455 | nan | 151 | 217 | 818.7 | 4045 | 0.6292 | 0.1114 | nan | nan | 19.69 | 3.485 | 526.2 | 2.732e+04 | 2813 | 177 | 423.4 | 1.082 | 0.004952 | 178 | 611.5 | 25.14 | 151 | 261.2 | 95.82 | 176.2 | 5.314 | 1.141 | 24.48 | 43.24 | 0.0001889 | 279 | 1469 | 1 |
+| ctd_Sk1_s195 | 32 | 4 | 128 | 127.5 | 0.9961 |  | 2500 | 2498 | 0.9991 |  | 167.8 | 6003 | 0 | 0.02501 | 1 | 0 | 4 | 135 | 1252 | 30795 | nan | 135 | 210 | 805.4 | 3909 | 0.5625 | 0.08269 | nan | nan | 23.95 | 3.521 | 475.4 | 2.761e+04 | 2469 | 147 | 293.2 | 1.083 | 0.004409 | 149.9 | 536.2 | 22.78 | 90.32 | 174.6 | 58.6 | 107 | 5.476 | 1.149 | 20.48 | 36.87 | 0.000181 | 239 | 1252 | 1 |
+| ctd_Sk2s2_s191 | 32 | 4 | 128 | 126.8 | 0.9906 |  | 2500 | 2498 | 0.999 |  | 738.2 | 8658 | 0 | 0.03607 | 1 | 0 | 4 | 133 | 901 | 30765 | nan | 133 | 210 | 814.3 | 3906 | 0.5542 | 0.1279 | nan | nan | 15.38 | 3.551 | 472.2 | 2.784e+04 | 2447 | 230.8 | 533.8 | 1.076 | 0.004367 | 241.9 | 725.5 | 22.79 | 142.9 | 333.2 | 64.57 | 172 | 5.432 | 1.144 | 19.94 | 33.02 | 3.538 | 458 | 901 | 2 |
+| ctd_Sk2s2_s192 | 32 | 4 | 128 | 128.3 | 1.002 |  | 2500 | 2499 | 0.9997 |  | 1577 | 9687 | 0 | 0.04036 | 1 | 0 | 4 | 132 | 796 | 31241 | nan | 132 | 224 | 818.8 | 3958 | 0.55 | 0.1107 | nan | nan | 17.14 | 3.45 | 455.4 | 2.705e+04 | 2303 | 201.3 | 411.1 | 1.07 | 0.004285 | 221.4 | 636.7 | 24.25 | 133.1 | 268.7 | 92.23 | 167.8 | 5.354 | 1.141 | 17.51 | 30.47 | 4.226 | 418 | 796 | 2 |
+| ctd_Sk2s2_s193 | 32 | 4 | 128 | 127.9 | 0.9992 |  | 2500 | 2500 | 0.9998 |  | 268.4 | 7495 | 0 | 0.03123 | 1 | 0 | 4 | 130 | 787 | 31115 | nan | 130 | 221 | 824.8 | 4069 | 0.5417 | 0.1215 | nan | nan | 15.48 | 3.471 | 451.2 | 2.721e+04 | 2465 | 224.2 | 464.2 | 1.07 | 0.004233 | 241.1 | 731.4 | 24.21 | 140 | 298.6 | 75.42 | 172 | 5.205 | 1.138 | 18.33 | 32.05 | 2.868 | 453 | 787 | 2 |
+| ctd_Sk2s2_s194 | 32 | 4 | 128 | 126.9 | 0.9914 |  | 2500 | 2497 | 0.9989 |  | 637.5 | 7387 | 0 | 0.03078 | 1 | 0 | 4 | 142 | 792 | 30949 | nan | 142 | 227 | 821.6 | 4186 | 0.5917 | 0.1089 | nan | nan | 17.34 | 3.191 | 453.2 | 2.502e+04 | 2641 | 184 | 392.4 | 1.072 | 0.004657 | 183.2 | 621.5 | 23.42 | 87.03 | 235.3 | 59.57 | 111.1 | 5.221 | 1.14 | 18.93 | 30.72 | 3.158 | 452 | 792 | 2 |
+| ctd_Sk2s2_s195 | 32 | 4 | 128 | 127.5 | 0.9961 |  | 2500 | 2498 | 0.9991 |  | 167.8 | 5954 | 0 | 0.02481 | 1 | 0 | 4 | 102 | 631 | 31295 | nan | 102 | 214 | 812.5 | 3908 | 0.425 | 0.07304 | nan | nan | 19.61 | 3.371 | 343.8 | 2.643e+04 | 1831 | 171.9 | 393.7 | 1.071 | 0.003331 | 181.3 | 581.6 | 22.89 | 73.96 | 183.8 | 57.27 | 85.98 | 5.494 | 1.144 | 14.5 | 26.04 | 2.301 | 356 | 631 | 2 |
+
+## B.s1: M1: pause removal off (p0) vs on (p1), 1 slot, plain/A/B (bin-p)  (logs/s1, 30 runs)
+
+| run | threads | writers | offered_qps | qps | rate_ratio | rate_flag | offered_wps | wps | wrate_ratio | wrate_flag | wr_p99_ms | stopped_ms | delayed_ms | stall_frac | max_imm | max_l0 | disk_peak_gb | rr_ran | busy | declines | compactions_total | compactions | compactions_all | purged_mb_sum_all | write_mb_sum_all | comp_per_s | slot_util | contention | cand_per_adm | purged_mb_per_slot_s | purged_mb_mean | purged_mb_sum | purged_entries_mean | write_mb_sum | hold_ms_mean | hold_ms_p99 | read_amp | adm_frac | adm_p50_ms | admitted_lat_p99_ms | nonrr_p50_ms | nonrr_p99_ms | overlap_lat_p99_ms | nonoverlap_lat_p99_ms | p99_ms | debt_gb | sa | t50_s | t90_s | pause_ms | range_rejects | busy_rejects | max_active |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| ctd_Ap0_s191 | 32 | 4 | 128 | 126.9 | 0.9914 |  | 2500 | 2499 | 0.9997 |  | 167.8 | 5813 | 0 | 0.02422 | 1 | 0 | 4 | 135 | 1239 | 30656 | nan | 135 | 207 | 818.5 | 3851 | 0.5625 | 0.08097 | nan | nan | 26.51 | 3.817 | 515.3 | 2.992e+04 | 2524 | 144 | 356.4 | 1.076 | 0.004432 | 74.18 | 292.7 | 22.08 | 88.39 | 141.3 | 74.47 | 92.28 | 5.324 | 1.141 | 20.54 | 37.28 | 4.942 | 232 | 1239 | 1 |
+| ctd_Ap0_s192 | 32 | 4 | 128 | 128.2 | 1.002 |  | 2500 | 2497 | 0.9989 |  | 188.7 | 6405 | 0 | 0.02669 | 1 | 0 | 4 | 152 | 1248 | 30950 | nan | 152 | 226 | 823.6 | 4076 | 0.6333 | 0.09365 | nan | nan | 22.29 | 3.296 | 501 | 2.584e+04 | 2714 | 147.9 | 279.6 | 1.076 | 0.004935 | 79.21 | 245.1 | 24.75 | 87.7 | 136.8 | 72.58 | 92.28 | 5.279 | 1.138 | 21.8 | 40.05 | 5.3 | 255 | 1248 | 1 |
+| ctd_Ap0_s193 | 32 | 4 | 128 | 127.9 | 0.9992 |  | 2500 | 2500 | 0.9998 |  | 222.3 | 7072 | 0 | 0.02947 | 1 | 0 | 4 | 153 | 1483 | 30579 | nan | 153 | 220 | 820.5 | 4011 | 0.6375 | 0.1182 | nan | nan | 19.47 | 3.612 | 552.6 | 2.832e+04 | 2792 | 185.5 | 418.4 | 1.083 | 0.004982 | 89.31 | 352.3 | 28.04 | 140.7 | 302.6 | 111 | 146.8 | 5.388 | 1.14 | 24.07 | 45.49 | 5.969 | 294 | 1483 | 1 |
+| ctd_Ap0_s194 | 32 | 4 | 128 | 126.9 | 0.9914 |  | 2500 | 2497 | 0.9989 |  | 180.4 | 6436 | 0 | 0.02682 | 1 | 0 | 4 | 153 | 1290 | 30617 | nan | 153 | 218 | 811.3 | 4033 | 0.6375 | 0.09185 | nan | nan | 23.62 | 3.402 | 520.6 | 2.667e+04 | 2801 | 144.1 | 381.8 | 1.081 | 0.005018 | 78.33 | 322.2 | 25.09 | 81.59 | 121.7 | 73.49 | 85.98 | 5.43 | 1.145 | 21.78 | 38.4 | 7.006 | 295 | 1290 | 1 |
+| ctd_Ap0_s195 | 32 | 4 | 128 | 127.5 | 0.9961 |  | 2500 | 2498 | 0.999 |  | 205.5 | 6848 | 0 | 0.02853 | 1 | 0 | 4 | 165 | 1425 | 30568 | nan | 165 | 236 | 833 | 4234 | 0.6875 | 0.1051 | nan | nan | 21.55 | 3.293 | 543.3 | 2.581e+04 | 2947 | 152.8 | 418.4 | 1.074 | 0.005389 | 78.26 | 357.4 | 23.64 | 95.12 | 149.6 | 74.46 | 100.7 | 5.117 | 1.133 | 24.51 | 41.95 | 9.817 | 267 | 1425 | 1 |
+| ctd_Ap1_s191 | 32 | 4 | 128 | 126.8 | 0.9906 |  | 2500 | 2497 | 0.9989 |  | 205.5 | 6864 | 0 | 0.0286 | 1 | 0 | 4 | 157 | 1411 | 30412 | nan | 157 | 226 | 818.6 | 4067 | 0.6542 | 0.09658 | nan | nan | 23.76 | 3.508 | 550.7 | 2.75e+04 | 2849 | 147.6 | 253.5 | 1.08 | 0.005155 | 79.56 | 171.2 | 24.11 | 91.19 | 147.4 | 77.25 | 96.47 | 5.289 | 1.141 | 23.78 | 40.81 | 0.03856 | 285 | 1411 | 1 |
+| ctd_Ap1_s192 | 32 | 4 | 128 | 128.2 | 1.002 |  | 2500 | 2497 | 0.999 |  | 172 | 6102 | 0 | 0.02542 | 1 | 0 | 4 | 147 | 1216 | 30973 | nan | 147 | 224 | 812.1 | 3982 | 0.6125 | 0.08396 | nan | nan | 24.37 | 3.34 | 491 | 2.619e+04 | 2589 | 137.1 | 237.5 | 1.079 | 0.004772 | 75.36 | 147.8 | 23.21 | 81.78 | 145.7 | 69.83 | 85.98 | 5.46 | 1.145 | 20.98 | 39.06 | 0.03172 | 266 | 1216 | 1 |
+| ctd_Ap1_s193 | 32 | 4 | 128 | 127.8 | 0.9984 |  | 2500 | 2498 | 0.9992 |  | 218.1 | 6789 | 0 | 0.02829 | 1 | 0 | 4 | 164 | 1555 | 30478 | nan | 164 | 231 | 838.5 | 4137 | 0.6833 | 0.1199 | nan | nan | 19.47 | 3.418 | 560.6 | 2.68e+04 | 2910 | 175.5 | 318.4 | 1.074 | 0.005341 | 89.96 | 272.5 | 25.82 | 131.1 | 210 | 91.93 | 138.4 | 5.116 | 1.13 | 25.7 | 46.37 | 0.03546 | 312 | 1555 | 1 |
+| ctd_Ap1_s194 | 32 | 4 | 128 | 126.9 | 0.9914 |  | 2500 | 2497 | 0.9989 |  | 192.9 | 6522 | 0 | 0.02718 | 1 | 0 | 4 | 157 | 1306 | 30618 | nan | 157 | 235 | 832.6 | 4318 | 0.6542 | 0.09161 | nan | nan | 23.07 | 3.231 | 507.2 | 2.532e+04 | 2888 | 140 | 228.5 | 1.07 | 0.005149 | 77.64 | 182.4 | 24.87 | 84.07 | 130.6 | 73.55 | 90.18 | 5.097 | 1.133 | 21.57 | 38.7 | 0.03628 | 261 | 1306 | 1 |
+| ctd_Ap1_s195 | 32 | 4 | 128 | 127.4 | 0.9953 |  | 2500 | 2497 | 0.9988 |  | 201.3 | 6610 | 0 | 0.02754 | 1 | 0 | 4 | 156 | 1391 | 30606 | nan | 156 | 225 | 814.4 | 4200 | 0.65 | 0.1032 | nan | nan | 21.03 | 3.34 | 521 | 2.618e+04 | 2911 | 158.8 | 274.3 | 1.081 | 0.005095 | 81.56 | 174.5 | 25.64 | 93.95 | 151.9 | 75.86 | 98.57 | 5.328 | 1.144 | 23.7 | 42.43 | 0.03901 | 274 | 1391 | 1 |
+| ctd_Bp0_s191 | 32 | 4 | 128 | 126.8 | 0.9906 |  | 2500 | 2498 | 0.9992 |  | 260 | 7786 | 0 | 0.03244 | 1 | 0 | 4 | 139 | 1199 | 30639 | nan | 139 | 211 | 814.8 | 3938 | 0.5792 | 0.06859 | nan | nan | 30.19 | 3.575 | 497 | 2.803e+04 | 2628 | 118.4 | 323.4 | 1.079 | 0.004564 | 110.8 | 343.8 | 24.4 | 93.61 | 174.5 | 69.66 | 102.8 | 5.321 | 1.143 | 21.32 | 38.24 | 27.28 | 285 | 1199 | 1 |
+| ctd_Bp0_s192 | 32 | 4 | 128 | 128.2 | 1.002 |  | 2500 | 2497 | 0.9988 |  | 285.2 | 7965 | 0 | 0.03319 | 1 | 0 | 4 | 128 | 1057 | 31192 | nan | 128 | 221 | 812.2 | 3909 | 0.5333 | 0.05518 | nan | nan | 33.1 | 3.425 | 438.4 | 2.685e+04 | 2289 | 103.5 | 291.1 | 1.077 | 0.004156 | 104.9 | 293.4 | 23.6 | 78.74 | 129.4 | 65.37 | 85.98 | 5.515 | 1.145 | 18.04 | 32.39 | 22.65 | 209 | 1057 | 1 |
+| ctd_Bp0_s193 | 32 | 4 | 128 | 127.9 | 0.9992 |  | 2500 | 2500 | 0.9998 |  | 771.8 | 9080 | 0 | 0.03783 | 1 | 0 | 4 | 149 | 1309 | 30770 | nan | 149 | 221 | 824.3 | 3947 | 0.6208 | 0.07563 | nan | nan | 28.42 | 3.462 | 515.8 | 2.714e+04 | 2679 | 121.8 | 379.1 | 1.076 | 0.004852 | 122.7 | 472.7 | 27.31 | 119.6 | 219.1 | 81.95 | 132.1 | 5.305 | 1.138 | 22.33 | 38.76 | 35.53 | 276 | 1309 | 1 |
+| ctd_Bp0_s194 | 32 | 4 | 128 | 126.9 | 0.9914 |  | 2500 | 2498 | 0.999 |  | 251.7 | 7486 | 0 | 0.03119 | 1 | 0 | 4 | 135 | 1086 | 30857 | nan | 135 | 225 | 820.1 | 3987 | 0.5625 | 0.06078 | nan | nan | 31.75 | 3.43 | 463.1 | 2.689e+04 | 2468 | 108 | 342.5 | 1.074 | 0.004428 | 108.2 | 372 | 21.98 | 77.97 | 137 | 58.67 | 88.08 | 5.318 | 1.14 | 18.37 | 33.35 | 27.13 | 252 | 1086 | 1 |
+| ctd_Bp0_s195 | 32 | 4 | 128 | 127.5 | 0.9961 |  | 2500 | 2498 | 0.999 |  | 197.1 | 6629 | 0 | 0.02762 | 1 | 0 | 4 | 131 | 1144 | 30897 | nan | 131 | 213 | 813.8 | 3929 | 0.5458 | 0.06411 | nan | nan | 29.87 | 3.509 | 459.6 | 2.751e+04 | 2396 | 117.4 | 360.7 | 1.078 | 0.004278 | 109.1 | 355.5 | 25.28 | 106.5 | 170.8 | 78.79 | 117.4 | 5.409 | 1.144 | 19.51 | 35.62 | 29.12 | 242 | 1144 | 1 |
+| ctd_Bp1_s191 | 32 | 4 | 128 | 126.9 | 0.9914 |  | 2500 | 2499 | 0.9996 |  | 201.3 | 6640 | 0 | 0.02767 | 1 | 0 | 4 | 138 | 1146 | 30787 | nan | 138 | 218 | 805 | 3834 | 0.575 | 0.05848 | nan | nan | 32.9 | 3.346 | 461.7 | 2.623e+04 | 2485 | 101.7 | 246.2 | 1.082 | 0.004531 | 91.46 | 286.4 | 23.94 | 86.65 | 161.2 | 69.06 | 94.37 | 5.494 | 1.149 | 19.66 | 34.45 | 21.59 | 183 | 1146 | 1 |
+| ctd_Bp1_s192 | 32 | 4 | 128 | 128.2 | 1.002 |  | 2500 | 2497 | 0.9989 |  | 197.1 | 6611 | 0 | 0.02755 | 1 | 0 | 4 | 156 | 1285 | 30947 | nan | 156 | 233 | 818.7 | 4124 | 0.65 | 0.07181 | nan | nan | 28.99 | 3.203 | 499.6 | 2.511e+04 | 2735 | 110.5 | 251.6 | 1.076 | 0.005065 | 103 | 296.2 | 25.26 | 106.9 | 178.6 | 78.87 | 115.3 | 5.352 | 1.141 | 21.6 | 37.74 | 24.86 | 214 | 1285 | 1 |
+| ctd_Bp1_s193 | 32 | 4 | 128 | 127.8 | 0.9984 |  | 2500 | 2498 | 0.9991 |  | 230.7 | 7209 | 0 | 0.03004 | 1 | 0 | 4 | 161 | 1453 | 30601 | nan | 161 | 229 | 839.5 | 4215 | 0.6708 | 0.08645 | nan | nan | 26.73 | 3.445 | 554.6 | 2.701e+04 | 2934 | 128.9 | 384.6 | 1.073 | 0.005243 | 126.8 | 362 | 27.72 | 158.2 | 281.6 | 104.9 | 167.8 | 5.049 | 1.129 | 24.45 | 43.63 | 35.21 | 293 | 1453 | 1 |
+| ctd_Bp1_s194 | 32 | 4 | 128 | 127 | 0.9922 |  | 2500 | 2499 | 0.9997 |  | 180.4 | 6128 | 0 | 0.02553 | 1 | 0 | 4 | 132 | 1088 | 30880 | nan | 132 | 214 | 816.2 | 4013 | 0.55 | 0.05633 | nan | nan | 34.07 | 3.489 | 460.5 | 27351 | 2468 | 102.4 | 215 | 1.075 | 0.004329 | 97.75 | 254 | 22.91 | 80.95 | 145.5 | 63.45 | 90.18 | 5.33 | 1.143 | 18.59 | 33.02 | 19.52 | 238 | 1088 | 1 |
+| ctd_Bp1_s195 | 32 | 4 | 128 | 127.5 | 0.9961 |  | 2500 | 2499 | 0.9997 |  | 192.9 | 6376 | 0 | 0.02657 | 1 | 0 | 4 | 129 | 1093 | 30949 | nan | 129 | 215 | 812.7 | 3977 | 0.5375 | 0.05416 | nan | nan | 34.57 | 3.483 | 449.3 | 2.731e+04 | 2354 | 100.8 | 197.6 | 1.078 | 0.004213 | 94.98 | 311.7 | 24.66 | 82.82 | 138.1 | 67.4 | 90.18 | 5.396 | 1.145 | 18.65 | 33.02 | 23.09 | 239 | 1093 | 1 |
+| ctd_Sp0_s191 | 32 | 4 | 128 | 126.8 | 0.9906 |  | 2500 | 2499 | 0.9996 |  | 213.9 | 6720 | 0 | 0.028 | 1 | 0 | 4 | 147 | 1285 | 30577 | nan | 147 | 220 | 812.9 | 3895 | 0.6125 | 0.08654 | nan | nan | 24.9 | 3.518 | 517.2 | 2.758e+04 | 2615 | 141.3 | 369.9 | 1.079 | 0.004826 | 142 | 492.5 | 25.64 | 128.4 | 152.3 | 117.7 | 146.8 | 5.423 | 1.144 | 21.5 | 37.48 | 5.762 | 252 | 1285 | 1 |
+| ctd_Sp0_s192 | 32 | 4 | 128 | 128.2 | 1.002 |  | 2500 | 2498 | 0.999 |  | 201.3 | 6656 | 0 | 0.02773 | 1 | 0 | 4 | 149 | 1314 | 30872 | nan | 149 | 220 | 812.2 | 3940 | 0.6208 | 0.09886 | nan | nan | 22.49 | 3.581 | 533.5 | 2.807e+04 | 2704 | 159.2 | 345.8 | 1.082 | 0.004837 | 172.7 | 398.6 | 26.61 | 109.4 | 156.4 | 83.57 | 130 | 5.349 | 1.145 | 22.15 | 40.05 | 5.964 | 273 | 1314 | 1 |
+| ctd_Sp0_s193 | 32 | 4 | 128 | 127.8 | 0.9984 |  | 2500 | 2497 | 0.999 |  | 201.3 | 6785 | 0 | 0.02827 | 1 | 0 | 4 | 148 | 1365 | 30649 | nan | 148 | 220 | 825.4 | 4008 | 0.6167 | 0.1009 | nan | nan | 22.31 | 3.65 | 540.3 | 2.862e+04 | 2713 | 163.6 | 343.2 | 1.077 | 0.00482 | 160.3 | 689.5 | 24.79 | 110.7 | 183.4 | 73.36 | 127.9 | 5.281 | 1.137 | 23.01 | 41.95 | 5.639 | 342 | 1365 | 1 |
+| ctd_Sp0_s194 | 32 | 4 | 128 | 126.9 | 0.9914 |  | 2500 | 2497 | 0.999 |  | 192.9 | 6658 | 0 | 0.02774 | 1 | 0 | 4 | 156 | 1545 | 30313 | nan | 156 | 223 | 821.1 | 4055 | 0.65 | 0.1195 | nan | nan | 19.22 | 3.534 | 551.4 | 2.771e+04 | 2822 | 183.9 | 441.3 | 1.08 | 0.005116 | 181.3 | 463.6 | 25.39 | 113.6 | 190.4 | 63.59 | 138.4 | 5.288 | 1.14 | 25.24 | 45.63 | 9.128 | 339 | 1545 | 1 |
+| ctd_Sp0_s195 | 32 | 4 | 128 | 127.4 | 0.9953 |  | 2500 | 2497 | 0.9989 |  | 192.9 | 6512 | 0 | 0.02714 | 1 | 0 | 4 | 153 | 1331 | 30647 | nan | 153 | 225 | 827.9 | 4171 | 0.6375 | 0.09249 | nan | nan | 22.69 | 3.292 | 503.7 | 2.581e+04 | 2755 | 145.1 | 269.1 | 1.074 | 0.004997 | 148.9 | 376.8 | 24.06 | 87.97 | 145 | 60.43 | 107 | 5.22 | 1.136 | 21.95 | 38.76 | 4.95 | 293 | 1331 | 1 |
+| ctd_Sp1_s191 | 32 | 4 | 128 | 126.8 | 0.9906 |  | 2500 | 2498 | 0.9992 |  | 188.7 | 6388 | 0 | 0.02662 | 1 | 0 | 4 | 142 | 1165 | 30705 | nan | 142 | 224 | 816 | 4049 | 0.5917 | 0.08717 | nan | nan | 22.63 | 3.334 | 473.5 | 2.614e+04 | 2568 | 147.3 | 264.6 | 1.078 | 0.004662 | 155.2 | 324.2 | 24.82 | 96.7 | 164.9 | 64.01 | 113.2 | 5.318 | 1.143 | 20.18 | 37.14 | 0.03763 | 240 | 1165 | 1 |
+| ctd_Sp1_s192 | 32 | 4 | 128 | 128.2 | 1.002 |  | 2500 | 2498 | 0.999 |  | 180.4 | 6166 | 0 | 0.02569 | 1 | 0 | 4 | 149 | 1374 | 30837 | nan | 149 | 213 | 818.5 | 3864 | 0.6208 | 0.09475 | nan | nan | 23.41 | 3.573 | 532.4 | 2.802e+04 | 2610 | 152.6 | 258.4 | 1.078 | 0.004837 | 158.9 | 432.6 | 24.19 | 93.71 | 167.7 | 62.14 | 111.1 | 5.388 | 1.141 | 22.64 | 40.03 | 0.03482 | 255 | 1374 | 1 |
+| ctd_Sp1_s193 | 32 | 4 | 128 | 127.9 | 0.9992 |  | 2500 | 2500 | 0.9998 |  | 226.5 | 6847 | 0 | 0.02853 | 1 | 0 | 4 | 146 | 1368 | 30739 | nan | 146 | 220 | 822.3 | 3958 | 0.6083 | 0.1152 | nan | nan | 18.28 | 3.463 | 505.6 | 2.715e+04 | 2657 | 189.4 | 332.1 | 1.077 | 0.004754 | 202 | 408.6 | 26.6 | 136.7 | 203.7 | 85.86 | 163.6 | 5.304 | 1.139 | 21.89 | 43.87 | 0.03472 | 249 | 1368 | 1 |
+| ctd_Sp1_s194 | 32 | 4 | 128 | 126.9 | 0.9914 |  | 2500 | 2497 | 0.999 |  | 184.5 | 6433 | 0 | 0.02681 | 1 | 0 | 4 | 149 | 1327 | 30594 | nan | 149 | 220 | 818.6 | 3925 | 0.6208 | 0.09358 | nan | nan | 21.91 | 3.303 | 492.2 | 2.589e+04 | 2631 | 150.7 | 269.3 | 1.078 | 0.004887 | 148.1 | 409 | 23.63 | 90.76 | 151 | 61.06 | 107 | 5.311 | 1.141 | 21.76 | 39.91 | 0.03438 | 279 | 1327 | 1 |
+| ctd_Sp1_s195 | 32 | 4 | 128 | 127.4 | 0.9953 |  | 2500 | 2497 | 0.9989 |  | 201.3 | 6751 | 0 | 0.02813 | 1 | 0 | 4 | 132 | 1176 | 30846 | nan | 132 | 208 | 806.2 | 3888 | 0.55 | 0.08024 | nan | nan | 23.66 | 3.452 | 455.7 | 2.706e+04 | 2449 | 145.9 | 254.1 | 1.081 | 0.004311 | 150.1 | 424.2 | 24.56 | 84.23 | 135.7 | 65.24 | 98.57 | 5.478 | 1.148 | 20.13 | 36.44 | 0.03503 | 266 | 1176 | 1 |
+
+## B.s3: M3: 2 slots, pause removal on, plain/A/B (bin-p)  (logs/s3, 15 runs)
+
+| run | threads | writers | offered_qps | qps | rate_ratio | rate_flag | offered_wps | wps | wrate_ratio | wrate_flag | wr_p99_ms | stopped_ms | delayed_ms | stall_frac | max_imm | max_l0 | disk_peak_gb | rr_ran | busy | declines | compactions_total | compactions | compactions_all | purged_mb_sum_all | write_mb_sum_all | comp_per_s | slot_util | contention | cand_per_adm | purged_mb_per_slot_s | purged_mb_mean | purged_mb_sum | purged_entries_mean | write_mb_sum | hold_ms_mean | hold_ms_p99 | read_amp | adm_frac | adm_p50_ms | admitted_lat_p99_ms | nonrr_p50_ms | nonrr_p99_ms | overlap_lat_p99_ms | nonoverlap_lat_p99_ms | p99_ms | debt_gb | sa | t50_s | t90_s | pause_ms | range_rejects | busy_rejects | max_active |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| ctd_Ap1s2_s191 | 32 | 4 | 128 | 126.8 | 0.9906 |  | 2500 | 2497 | 0.999 |  | 264.2 | 7980 | 0 | 0.03325 | 1 | 0 | 4 | 156 | 1115 | 30460 | nan | 156 | 227 | 815.5 | 4049 | 0.65 | 0.1765 | nan | nan | 12.47 | 3.385 | 528.1 | 2.654e+04 | 2771 | 271.5 | 515.9 | 1.081 | 0.005122 | 161.6 | 435 | 27.97 | 210.6 | 398.8 | 104.2 | 226.5 | 5.321 | 1.143 | 23.7 | 38.88 | 4.632 | 532 | 1115 | 2 |
+| ctd_Ap1s2_s192 | 32 | 4 | 128 | 128.2 | 1.002 |  | 2500 | 2497 | 0.9988 |  | 230.7 | 7097 | 0 | 0.02957 | 1 | 0 | 4 | 147 | 961 | 31051 | nan | 147 | 219 | 814 | 4084 | 0.6125 | 0.1486 | nan | nan | 14.28 | 3.464 | 509.1 | 2.715e+04 | 2725 | 242.6 | 469.3 | 1.076 | 0.004772 | 150.7 | 339.4 | 27.16 | 146.4 | 249.2 | 95.65 | 163.6 | 5.371 | 1.144 | 20.7 | 35.82 | 4.73 | 448 | 961 | 2 |
+| ctd_Ap1s2_s193 | 32 | 4 | 128 | 127.8 | 0.9984 |  | 2500 | 2497 | 0.9989 |  | 230.7 | 7058 | 0 | 0.02941 | 1 | 0 | 4 | 141 | 931 | 30887 | nan | 141 | 218 | 821.4 | 3991 | 0.5875 | 0.1697 | nan | nan | 12.19 | 3.522 | 496.7 | 2.762e+04 | 2595 | 288.9 | 578.6 | 1.076 | 0.004592 | 158 | 472.1 | 27.82 | 196.3 | 347.6 | 108.1 | 213.9 | 5.392 | 1.14 | 21.36 | 38.74 | 4.38 | 540 | 931 | 2 |
+| ctd_Ap1s2_s194 | 32 | 4 | 128 | 126.9 | 0.9914 |  | 2500 | 2497 | 0.9988 |  | 218.1 | 7085 | 0 | 0.02952 | 1 | 0 | 4 | 151 | 976 | 30708 | nan | 151 | 226 | 821.3 | 4203 | 0.6292 | 0.1558 | nan | nan | 13.81 | 3.418 | 516.1 | 2.68e+04 | 2861 | 247.6 | 465.5 | 1.077 | 0.004952 | 162 | 417.4 | 26 | 126.9 | 291.7 | 75.55 | 146.8 | 5.24 | 1.14 | 21.03 | 37.53 | 7.82 | 510 | 976 | 2 |
+| ctd_Ap1s2_s195 | 32 | 4 | 128 | 127.4 | 0.9953 |  | 2500 | 2497 | 0.9988 |  | 226.5 | 7272 | 0 | 0.0303 | 1 | 0 | 4 | 144 | 934 | 30867 | nan | 144 | 227 | 827.7 | 4207 | 0.6 | 0.142 | nan | nan | 14.14 | 3.346 | 481.9 | 2.623e+04 | 2700 | 236.6 | 451.1 | 1.07 | 0.004703 | 146.2 | 353.5 | 26.22 | 122.9 | 254.6 | 69.48 | 138.4 | 5.177 | 1.136 | 20.03 | 34.12 | 3.267 | 468 | 934 | 2 |
+| ctd_Bp1s2_s191 | 32 | 4 | 128 | 126.8 | 0.9906 |  | 2500 | 2498 | 0.9991 |  | 180.4 | 6149 | 0 | 0.02562 | 1 | 0 | 4 | 106 | 647 | 31171 | nan | 106 | 213 | 814.4 | 3919 | 0.4417 | 0.06105 | nan | nan | 25.09 | 3.468 | 367.6 | 2.718e+04 | 2007 | 138.2 | 320.6 | 1.071 | 0.00348 | 122.6 | 395.5 | 23.35 | 83.84 | 197.1 | 62.76 | 92.28 | 5.392 | 1.144 | 14.98 | 26.17 | 21.9 | 303 | 647 | 2 |
+| ctd_Bp1s2_s192 | 32 | 4 | 128 | 128.2 | 1.002 |  | 2500 | 2497 | 0.999 |  | 213.9 | 6884 | 0 | 0.02868 | 1 | 0 | 4 | 139 | 913 | 31139 | nan | 139 | 222 | 822.4 | 3885 | 0.5792 | 0.1013 | nan | nan | 19.9 | 3.481 | 483.8 | 2.729e+04 | 2465 | 174.9 | 382.5 | 1.07 | 0.004513 | 180.6 | 531.7 | 27.05 | 158.3 | 308.8 | 115.4 | 180.4 | 5.343 | 1.139 | 19.48 | 31.8 | 31.14 | 405 | 913 | 2 |
+| ctd_Bp1s2_s193 | 32 | 4 | 128 | 127.9 | 0.9992 |  | 2500 | 2499 | 0.9997 |  | 218.1 | 6796 | 0 | 0.02831 | 1 | 0 | 4 | 136 | 878 | 31075 | nan | 136 | 219 | 823.5 | 4010 | 0.5667 | 0.1128 | nan | nan | 16.69 | 3.323 | 452 | 2.605e+04 | 2478 | 199.1 | 481.4 | 1.072 | 0.004429 | 203.9 | 633.1 | 25.75 | 151.7 | 341.5 | 79.5 | 172 | 5.324 | 1.138 | 19.31 | 34.08 | 39.04 | 404 | 878 | 2 |
+| ctd_Bp1s2_s194 | 32 | 4 | 128 | 127 | 0.9922 |  | 2500 | 2499 | 0.9998 |  | 239.1 | 7240 | 0 | 0.03017 | 1 | 0 | 4 | 140 | 885 | 30904 | nan | 140 | 224 | 814.7 | 4090 | 0.5833 | 0.09226 | nan | nan | 21.4 | 3.386 | 474 | 2.654e+04 | 2625 | 158.2 | 368.2 | 1.075 | 0.004592 | 149 | 445.2 | 24.82 | 113.3 | 242.8 | 77.5 | 134.2 | 5.48 | 1.143 | 18.51 | 29.74 | 28.6 | 407 | 885 | 2 |
+| ctd_Bp1s2_s195 | 32 | 4 | 128 | 127.5 | 0.9961 |  | 2500 | 2499 | 0.9997 |  | 192.9 | 6358 | 0 | 0.02649 | 1 | 0 | 4 | 103 | 684 | 31273 | nan | 103 | 214 | 826.8 | 3957 | 0.4292 | 0.06664 | nan | nan | 22.4 | 3.478 | 358.2 | 2.726e+04 | 1916 | 155.3 | 332.4 | 1.065 | 0.003364 | 144.9 | 401.2 | 24.26 | 84.06 | 226.5 | 62.43 | 94.37 | 5.284 | 1.137 | 14.51 | 26.63 | 25.48 | 325 | 684 | 2 |
+| ctd_Sp1s2_s191 | 32 | 4 | 128 | 126.8 | 0.9906 |  | 2500 | 2498 | 0.999 |  | 188.7 | 6394 | 0 | 0.02664 | 1 | 0 | 4 | 122 | 765 | 30980 | nan | 122 | 222 | 815.9 | 4061 | 0.5083 | 0.1029 | nan | nan | 16.15 | 3.269 | 398.8 | 2.563e+04 | 2205 | 202.5 | 362.2 | 1.072 | 0.004006 | 214.4 | 536.5 | 23.19 | 95.39 | 278.2 | 59.55 | 117.4 | 5.287 | 1.143 | 16.86 | 28.39 | 2.706 | 367 | 765 | 2 |
+| ctd_Sp1s2_s192 | 32 | 4 | 128 | 128.2 | 1.002 |  | 2500 | 2497 | 0.9988 |  | 222.3 | 7037 | 0 | 0.02932 | 1 | 0 | 4 | 144 | 936 | 31075 | nan | 144 | 221 | 806.3 | 3904 | 0.6 | 0.1349 | nan | nan | 15.39 | 3.46 | 498.3 | 2.713e+04 | 2544 | 224.8 | 509.9 | 1.08 | 0.004675 | 244.5 | 634.1 | 27.35 | 136.1 | 321.7 | 76.62 | 163.6 | 5.511 | 1.148 | 20.08 | 34.05 | 5.162 | 447 | 936 | 2 |
+| ctd_Sp1s2_s193 | 32 | 4 | 128 | 127.9 | 0.9992 |  | 2500 | 2500 | 0.9999 |  | 209.7 | 6738 | 0 | 0.02808 | 1 | 0 | 4 | 129 | 812 | 31140 | nan | 129 | 222 | 822.6 | 4104 | 0.5375 | 0.1163 | nan | nan | 15.19 | 3.288 | 424.1 | 2.577e+04 | 2389 | 216.4 | 455.2 | 1.07 | 0.004201 | 239.4 | 734.8 | 25.04 | 145.5 | 295.7 | 77.69 | 172 | 5.365 | 1.139 | 17.99 | 31.43 | 6.503 | 402 | 812 | 2 |
+| ctd_Sp1s2_s194 | 32 | 4 | 128 | 127 | 0.9922 |  | 2500 | 2499 | 0.9996 |  | 176.2 | 5967 | 0 | 0.02486 | 1 | 0 | 4 | 122 | 716 | 31112 | nan | 122 | 221 | 814.3 | 3962 | 0.5083 | 0.09382 | nan | nan | 18.21 | 3.36 | 409.9 | 2.634e+04 | 2193 | 184.6 | 350.7 | 1.075 | 0.004001 | 202.1 | 531 | 22.75 | 82.09 | 196 | 57.79 | 96.47 | 5.378 | 1.144 | 16.57 | 28.91 | 2.898 | 371 | 716 | 2 |
+| ctd_Sp1s2_s195 | 32 | 4 | 128 | 127.5 | 0.9961 |  | 2500 | 2497 | 0.999 |  | 209.7 | 6922 | 0 | 0.02884 | 1 | 0 | 4 | 138 | 877 | 30920 | nan | 138 | 224 | 811.1 | 4115 | 0.575 | 0.1212 | nan | nan | 15.55 | 3.277 | 452.2 | 2.569e+04 | 2493 | 210.8 | 395 | 1.077 | 0.004507 | 228 | 573.4 | 25.97 | 121.5 | 257.4 | 67.73 | 151 | 5.399 | 1.145 | 18.79 | 31.51 | 2.752 | 475 | 877 | 2 |
+
+## B.t: 3 and 4 slots, plain, pause kept (bin-k)  (logs/t, 14 runs)
+
+| run | threads | writers | offered_qps | qps | rate_ratio | rate_flag | offered_wps | wps | wrate_ratio | wrate_flag | wr_p99_ms | stopped_ms | delayed_ms | stall_frac | max_imm | max_l0 | disk_peak_gb | rr_ran | busy | declines | compactions_total | compactions | compactions_all | purged_mb_sum_all | write_mb_sum_all | comp_per_s | slot_util | contention | cand_per_adm | purged_mb_per_slot_s | purged_mb_mean | purged_mb_sum | purged_entries_mean | write_mb_sum | hold_ms_mean | hold_ms_p99 | read_amp | adm_frac | adm_p50_ms | admitted_lat_p99_ms | nonrr_p50_ms | nonrr_p99_ms | overlap_lat_p99_ms | nonoverlap_lat_p99_ms | p99_ms | debt_gb | sa | t50_s | t90_s | pause_ms | range_rejects | busy_rejects | max_active |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| ctd_Sk3_s191 | 32 | 4 | 128 | 126.9 | 0.9914 |  | 2500 | 2499 | 0.9996 |  | 167.8 | 6073 | 0 | 0.0253 | 1 | 0 | 4 | 94 | 407 | 31218 | nan | 94 | 224 | 818.3 | 4022 | 0.3917 | 0.08129 | nan | nan | 15.81 | 3.282 | 308.5 | 2.572e+04 | 1714 | 207.5 | 407.8 | 1.07 | 0.003086 | 220.2 | 511.9 | 22.71 | 92.02 | 348.4 | 68.11 | 111.1 | 5.311 | 1.141 | 13.44 | 24.14 | 5.207 | 485 | 407 | 3 |
+| ctd_Sk3_s192 | 32 | 4 | 128 | 128.2 | 1.002 |  | 2500 | 2497 | 0.9989 |  | 239.1 | 6966 | 0 | 0.02902 | 1 | 0 | 4 | 98 | 467 | 31538 | nan | 98 | 227 | 821.8 | 4108 | 0.4083 | 0.0808 | nan | nan | 16.72 | 3.309 | 324.2 | 2.593e+04 | 1838 | 197.9 | 416.9 | 1.065 | 0.003182 | 202.1 | 607.6 | 20.88 | 70.7 | 285.5 | 52.15 | 85.98 | 5.269 | 1.139 | 13.39 | 24.09 | 6.438 | 447 | 467 | 3 |
+| ctd_Sk3_s193 | 32 | 4 | 128 | 127.8 | 0.9984 |  | 2500 | 2497 | 0.9989 |  | 184.5 | 6572 | 0 | 0.02739 | 1 | 0 | 4 | 111 | 484 | 31330 | nan | 111 | 226 | 811.4 | 4066 | 0.4625 | 0.1202 | nan | nan | 12.28 | 3.191 | 354.2 | 2.501e+04 | 2020 | 259.8 | 552.5 | 1.073 | 0.003615 | 272.1 | 592.6 | 22.91 | 101.8 | 337.4 | 58.13 | 127.9 | 5.429 | 1.145 | 14.86 | 27.26 | 5.502 | 536 | 484 | 3 |
+| ctd_Sk3_s194 | 32 | 4 | 128 | 126.9 | 0.9914 |  | 2500 | 2497 | 0.9987 |  | 264.2 | 8250 | 0 | 0.03437 | 1 | 0 | 4 | 124 | 548 | 31082 | nan | 124 | 226 | 813.2 | 3952 | 0.5167 | 0.1427 | nan | nan | 12.06 | 3.331 | 413.1 | 2.611e+04 | 2172 | 276.2 | 589.9 | 1.072 | 0.004067 | 289.4 | 902.9 | 26.01 | 130.1 | 443.3 | 76.83 | 167.8 | 5.492 | 1.144 | 16.11 | 28.42 | 6.713 | 564 | 548 | 3 |
+| ctd_Sk3_s195 | 32 | 4 | 128 | 127.5 | 0.9961 |  | 2500 | 2499 | 0.9997 |  | 1812 | 1.108e+04 | 0 | 0.04618 | 1 | 0 | 4 | 134 | 696 | 30892 | nan | 134 | 215 | 809.3 | 3892 | 0.5583 | 0.1941 | nan | nan | 9.723 | 3.38 | 453 | 2.65e+04 | 2424 | 347.7 | 671.7 | 1.078 | 0.004376 | 408.1 | 1151 | 28.41 | 236.1 | 690.8 | 106.5 | 302 | 5.611 | 1.146 | 19.14 | 31.84 | 6.763 | 693 | 696 | 3 |
+| ctd_Sk4_s191 | 32 | 4 | 128 | 126.8 | 0.9906 |  | 2500 | 2498 | 0.9992 |  | 163.6 | 5962 | 0 | 0.02484 | 1 | 0 | 4 | 83 | 292 | 31301 | nan | 83 | 217 | 820.6 | 3907 | 0.3458 | 0.08121 | nan | nan | 14.6 | 3.429 | 284.6 | 2.688e+04 | 1564 | 234.8 | 508.5 | 1.068 | 0.002725 | 217.2 | 573.3 | 20.07 | 70.89 | 349.1 | 49.31 | 83.89 | 5.445 | 1.14 | 12.49 | 23.86 | 5.816 | 524 | 292 | 4 |
+| ctd_Sk4_s192 | 32 | 4 | 128 | 128.2 | 1.002 |  | 2500 | 2498 | 0.9991 |  | 167.8 | 6163 | 0 | 0.02568 | 1 | 0 | 4 | 82 | 355 | 31600 | nan | 82 | 210 | 801.2 | 3668 | 0.3417 | 0.07797 | nan | nan | 15.19 | 3.467 | 284.3 | 2.718e+04 | 1464 | 228.2 | 485.6 | 1.076 | 0.002662 | 219.4 | 590 | 21.94 | 74.63 | 344 | 56.39 | 85.98 | 5.676 | 1.151 | 12.83 | 23.21 | 8.703 | 514 | 355 | 4 |
+| ctd_Sk4_s193 | 32 | 4 | 128 | 127.8 | 0.9984 |  | 2500 | 2497 | 0.9989 |  | 209.7 | 6810 | 0 | 0.02837 | 1 | 0 | 4 | 84 | 275 | 31546 | nan | 84 | 222 | 816.7 | 3996 | 0.35 | 0.08195 | nan | nan | 14.02 | 3.282 | 275.7 | 2.573e+04 | 1648 | 234.1 | 516.7 | 1.068 | 0.002735 | 247.8 | 694.2 | 22.51 | 73.32 | 333.9 | 55.4 | 83.89 | 5.458 | 1.142 | 12.45 | 22.26 | 8.46 | 533 | 275 | 4 |
+| ctd_Sk4_s194 | 32 | 4 | 128 | 127 | 0.9922 |  | 2500 | 2499 | 0.9998 |  | 226.5 | 7333 | 0 | 0.03055 | 1 | 0 | 4 | 105 | 352 | 31215 | nan | 105 | 223 | 817.4 | 3996 | 0.4375 | 0.1143 | nan | nan | 11.94 | 3.118 | 327.4 | 2.444e+04 | 1915 | 261.2 | 520.8 | 1.069 | 0.003444 | 283.9 | 705.6 | 26.5 | 115.3 | 512.5 | 76.54 | 155.2 | 5.388 | 1.142 | 14.26 | 26.11 | 7.244 | 630 | 352 | 4 |
+| ctd_Sk4_s195 | 32 | 4 | 128 | 127.5 | 0.9961 |  | 2500 | 2498 | 0.999 |  | 4966 | 1.35e+04 | 0 | 0.05626 | 1 | 0 | 4 | 121 | 454 | 31015 | nan | 121 | 215 | 818.1 | 3918 | 0.5042 | 0.1974 | nan | nan | 8.853 | 3.466 | 419.4 | 2.717e+04 | 2213 | 391.5 | 899.5 | 1.073 | 0.003952 | 420.8 | 1454 | 25.5 | 235 | 830.2 | 73.34 | 293.6 | 5.408 | 1.141 | 17.26 | 30.36 | 9.512 | 812 | 454 | 4 |
+| stress_T3 | 4 | 4 | 20 | 18.9 | 0.945 |  | 1000 | 999.6 | 0.9996 |  | 8858 | 3.91e+04 | 0 | 0.6516 | 2 | 0 | 0 | 235 | 0 | 452 | nan | 235 | 235 | 32.37 | 238.5 | 3.917 | 0.9201 | nan | nan | 0.5863 | 0.1377 | 32.37 | 1040 | 238.5 | 234.9 | 2277 | 1.06 | 0.2074 | 141.8 | 4246 | 58.18 | 3428 | 3431 | 3143 | 3490 | 0.09808 | 0.02279 |  |  |  |  |  |  |
+| stress_T4 | 4 | 4 | 20 | 18.8 | 0.94 | LOW | 1000 | 994.9 | 0.9949 |  | 6442 | 4.929e+04 | 0 | 0.8215 | 2 | 0 | 0 | 222 | 0 | 406 | nan | 222 | 222 | 30.52 | 271.8 | 3.7 | 0.9742 | nan | nan | 0.5222 | 0.1375 | 30.52 | 1038 | 271.8 | 263.3 | 1899 | 1.049 | 0.1959 | 353.2 | 4824 | 69.02 | 3642 | 3493 | 3621 | 4429 | 0.1329 | 0.02382 |  |  |  |  |  |  |
+| stress_U3 | 4 | 4 | 20 | 18.8 | 0.94 | LOW | 1000 | 997.3 | 0.9973 |  | 8053 | 3.407e+04 | 0 | 0.5679 | 2 | 0 | 0 | 299 | 0 | 466 | nan | 299 | 299 | 31.4 | 200.6 | 4.983 | 0.8087 | nan | nan | 0.6471 | 0.105 | 31.4 | 793.1 | 200.6 | 162.3 | 1588 | 1.068 | 0.2639 | 94.07 | 5406 | 50.07 | 4445 | 3491 | 4844 | 4698 | 0.1336 | 0.02331 |  |  |  |  |  |  |
+| stress_U4 | 4 | 4 | 20 | 18.6 | 0.93 | LOW | 1000 | 985.5 | 0.9855 | LOW | 9932 | 4.839e+04 | 0 | 0.8064 | 2 | 0 | 0 | 248 | 0 | 344 | nan | 248 | 248 | 31.79 | 273.1 | 4.133 | 0.9686 | nan | nan | 0.5471 | 0.1282 | 31.79 | 969.5 | 273.1 | 234.3 | 2124 | 1.063 | 0.2189 | 184 | 4984 | 103.1 | 3786 | 3398 | 4995 | 4832 | 0.09828 | 0.02309 |  |  |  |  |  |  |
+
+## B.v: 3 and 4 slots, plain, pause removal on (bin-p)  (logs/v, 14 runs)
+
+| run | threads | writers | offered_qps | qps | rate_ratio | rate_flag | offered_wps | wps | wrate_ratio | wrate_flag | wr_p99_ms | stopped_ms | delayed_ms | stall_frac | max_imm | max_l0 | disk_peak_gb | rr_ran | busy | declines | compactions_total | compactions | compactions_all | purged_mb_sum_all | write_mb_sum_all | comp_per_s | slot_util | contention | cand_per_adm | purged_mb_per_slot_s | purged_mb_mean | purged_mb_sum | purged_entries_mean | write_mb_sum | hold_ms_mean | hold_ms_p99 | read_amp | adm_frac | adm_p50_ms | admitted_lat_p99_ms | nonrr_p50_ms | nonrr_p99_ms | overlap_lat_p99_ms | nonoverlap_lat_p99_ms | p99_ms | debt_gb | sa | t50_s | t90_s | pause_ms | range_rejects | busy_rejects | max_active |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| ctd_Sp1s3_s191 | 32 | 4 | 128 | 126.8 | 0.9906 |  | 2500 | 2498 | 0.9991 |  | 146.8 | 5583 | 0 | 0.02326 | 1 | 0 | 4 | 89 | 448 | 31204 | nan | 89 | 214 | 818.6 | 3840 | 0.3708 | 0.07349 | nan | nan | 18.31 | 3.628 | 322.9 | 2.844e+04 | 1657 | 198.2 | 421.5 | 1.069 | 0.002922 | 200.9 | 558.9 | 21.5 | 71.93 | 305 | 54.48 | 88.08 | 5.302 | 1.141 | 13.59 | 23.9 | 7.22 | 468 | 448 | 3 |
+| ctd_Sp1s3_s192 | 32 | 4 | 128 | 128.2 | 1.002 |  | 2500 | 2498 | 0.999 |  | 155.2 | 5625 | 0 | 0.02344 | 1 | 0 | 4 | 123 | 534 | 31400 | nan | 123 | 233 | 820.8 | 4213 | 0.5125 | 0.1062 | nan | nan | 15.56 | 3.225 | 396.6 | 2.528e+04 | 2171 | 207.2 | 493.3 | 1.067 | 0.003993 | 215.8 | 637.3 | 22.08 | 82.84 | 309.2 | 56.15 | 107 | 5.307 | 1.14 | 16 | 26.57 | 9.539 | 512 | 534 | 3 |
+| ctd_Sp1s3_s193 | 32 | 4 | 128 | 127.9 | 0.9992 |  | 2500 | 2499 | 0.9998 |  | 226.5 | 6777 | 0 | 0.02824 | 1 | 0 | 4 | 124 | 543 | 31223 | nan | 124 | 219 | 819.5 | 3981 | 0.5167 | 0.1471 | nan | nan | 11.7 | 3.331 | 413 | 2.611e+04 | 2220 | 284.7 | 570.8 | 1.071 | 0.004038 | 326.7 | 872.3 | 25.89 | 201.4 | 456 | 105.2 | 255.9 | 5.366 | 1.141 | 16.85 | 30.42 | 12.99 | 591 | 543 | 3 |
+| ctd_Sp1s3_s194 | 32 | 4 | 128 | 127 | 0.9922 |  | 2500 | 2499 | 0.9996 |  | 226.5 | 7138 | 0 | 0.02974 | 1 | 0 | 4 | 131 | 640 | 30949 | nan | 131 | 227 | 813.4 | 4017 | 0.5458 | 0.1569 | nan | nan | 11.49 | 3.302 | 432.6 | 2.589e+04 | 2368 | 287.5 | 510.1 | 1.076 | 0.004296 | 334.9 | 876.6 | 27.98 | 181 | 449.1 | 111.6 | 230.7 | 5.449 | 1.144 | 17.13 | 30.11 | 13.41 | 604 | 640 | 3 |
+| ctd_Sp1s3_s195 | 32 | 4 | 128 | 127.4 | 0.9953 |  | 2500 | 2497 | 0.9989 |  | 239.1 | 7641 | 0 | 0.03184 | 1 | 0 | 4 | 129 | 638 | 30973 | nan | 129 | 215 | 808.7 | 3946 | 0.5375 | 0.174 | nan | nan | 10.74 | 3.475 | 448.3 | 2.724e+04 | 2398 | 323.7 | 774.9 | 1.08 | 0.004213 | 372.7 | 1085 | 27.58 | 197.3 | 587 | 84.23 | 239.1 | 5.459 | 1.147 | 18.12 | 31.24 | 12.82 | 670 | 638 | 3 |
+| ctd_Sp1s4_s191 | 32 | 4 | 128 | 126.8 | 0.9906 |  | 2500 | 2497 | 0.9988 |  | 155.2 | 5901 | 0 | 0.02459 | 1 | 0 | 4 | 92 | 316 | 31248 | nan | 92 | 214 | 810 | 3922 | 0.3833 | 0.08771 | nan | nan | 14.03 | 3.211 | 295.4 | 2.517e+04 | 1737 | 228.8 | 467.1 | 1.073 | 0.003021 | 257.7 | 881 | 22.74 | 80.06 | 335.1 | 56.1 | 94.37 | 5.461 | 1.146 | 13.49 | 23.86 | 13.5 | 556 | 316 | 4 |
+| ctd_Sp1s4_s192 | 32 | 4 | 128 | 128.3 | 1.002 |  | 2500 | 2499 | 0.9997 |  | 172 | 5949 | 0 | 0.02479 | 1 | 0 | 4 | 103 | 351 | 31500 | nan | 103 | 218 | 812.3 | 3925 | 0.4292 | 0.1066 | nan | nan | 13.71 | 3.406 | 350.8 | 2.67e+04 | 1906 | 248.5 | 575.3 | 1.071 | 0.003344 | 250.5 | 789 | 24.87 | 92.7 | 483.6 | 64.33 | 115.3 | 5.425 | 1.145 | 14.64 | 25.23 | 18.45 | 610 | 351 | 4 |
+| ctd_Sp1s4_s193 | 32 | 4 | 128 | 127.8 | 0.9984 |  | 2500 | 2497 | 0.9989 |  | 255.9 | 7748 | 0 | 0.03228 | 1 | 0 | 4 | 137 | 482 | 31069 | nan | 137 | 218 | 818.8 | 3924 | 0.5708 | 0.2341 | nan | nan | 8.55 | 3.507 | 480.4 | 2.749e+04 | 2486 | 410.1 | 853.3 | 1.075 | 0.004461 | 502.2 | 1132 | 28.62 | 271.6 | 703.3 | 88 | 343.9 | 5.355 | 1.141 | 19.13 | 32.93 | 23.3 | 807 | 482 | 4 |
+| ctd_Sp1s4_s194 | 32 | 4 | 128 | 127 | 0.9922 |  | 2500 | 2499 | 0.9995 |  | 222.3 | 6755 | 0 | 0.02814 | 1 | 0 | 4 | 145 | 543 | 30809 | nan | 145 | 223 | 815.7 | 4000 | 0.6042 | 0.2486 | nan | nan | 8.366 | 3.442 | 499.2 | 2.699e+04 | 2644 | 411.5 | 836 | 1.077 | 0.004756 | 480.9 | 1075 | 26.32 | 244.1 | 852.1 | 78.98 | 327.2 | 5.333 | 1.143 | 19.62 | 33.28 | 18.74 | 845 | 543 | 4 |
+| ctd_Sp1s4_s195 | 32 | 4 | 128 | 127.5 | 0.9961 |  | 2500 | 2498 | 0.9991 |  | 310.4 | 7867 | 0 | 0.03278 | 1 | 0 | 4 | 145 | 555 | 30735 | nan | 145 | 224 | 798.2 | 4019 | 0.6042 | 0.2974 | nan | nan | 6.739 | 3.317 | 481 | 2.6e+04 | 2625 | 492.2 | 1110 | 1.088 | 0.004735 | 585.1 | 2181 | 27.32 | 426.2 | 1534 | 87.32 | 511.7 | 5.525 | 1.153 | 21.31 | 36.57 | 21.2 | 982 | 555 | 4 |
+| stress_V3 | 4 | 4 | 20 | 18.6 | 0.93 | LOW | 1000 | 984.5 | 0.9845 | LOW | 2215 | 3.439e+04 | 0 | 0.5732 | 2 | 0 | 0 | 226 | 0 | 465 | nan | 226 | 226 | 32.42 | 257.6 | 3.767 | 0.9723 | nan | nan | 0.5557 | 0.1435 | 32.42 | 1085 | 257.6 | 258.1 | 2447 | 1.053 | 0.1995 | 98.67 | 4465 | 170.1 | 3905 | 4238 | 3393 | 4228 | 0.11 | 0.02273 |  |  |  |  |  |  |
+| stress_V4 | 4 | 4 | 20 | 18.9 | 0.945 |  | 1000 | 999.5 | 0.9995 |  | 3355 | 3.634e+04 | 0 | 0.6056 | 2 | 0 | 0 | 227 | 0 | 447 | nan | 227 | 227 | 31.29 | 242.5 | 3.783 | 1.004 | nan | nan | 0.5192 | 0.1378 | 31.29 | 1040 | 242.5 | 265.5 | 2866 | 1.049 | 0.2004 | 105.1 | 5534 | 129.5 | 4822 | 4864 | 4520 | 5100 | 0.1039 | 0.02338 |  |  |  |  |  |  |
+| stress_X3 | 4 | 4 | 20 | 18.9 | 0.945 |  | 1000 | 999.7 | 0.9997 |  | 2215 | 3.146e+04 | 0 | 0.5243 | 2 | 0 | 0 | 258 | 0 | 506 | nan | 258 | 258 | 30.85 | 222.3 | 4.3 | 0.7909 | nan | nan | 0.6501 | 0.1196 | 30.85 | 902.4 | 222.3 | 183.9 | 1840 | 1.047 | 0.2277 | 112 | 3319 | 67.25 | 2461 | 2643 | 1656 | 2751 | 0.1044 | 0.02361 |  |  |  |  |  |  |
+| stress_X4 | 4 | 4 | 20 | 18.5 | 0.925 | LOW | 1000 | 980 | 0.98 | LOW | 2080 | 41737 | 0 | 0.6956 | 2 | 0 | 0 | 165 | 0 | 527 | nan | 165 | 165 | 32.68 | 283.1 | 2.75 | 0.922 | nan | nan | 0.5908 | 0.1981 | 32.68 | 1495 | 283.1 | 335.3 | 2035 | 1.051 | 0.1456 | 173 | 4530 | 439.4 | 3663 | 3784 | 2449 | 3825 | 0.09248 | 0.0226 |  |  |  |  |  |  |
+
+## B.u: 1/k at 2 slots: F2 first-arrival, K116, K95 (bin-k)  (logs/u, 15 runs)
+
+| run | threads | writers | offered_qps | qps | rate_ratio | rate_flag | offered_wps | wps | wrate_ratio | wrate_flag | wr_p99_ms | stopped_ms | delayed_ms | stall_frac | max_imm | max_l0 | disk_peak_gb | rr_ran | busy | declines | compactions_total | compactions | compactions_all | purged_mb_sum_all | write_mb_sum_all | comp_per_s | slot_util | contention | cand_per_adm | purged_mb_per_slot_s | purged_mb_mean | purged_mb_sum | purged_entries_mean | write_mb_sum | hold_ms_mean | hold_ms_p99 | read_amp | adm_frac | adm_p50_ms | admitted_lat_p99_ms | nonrr_p50_ms | nonrr_p99_ms | overlap_lat_p99_ms | nonoverlap_lat_p99_ms | p99_ms | debt_gb | sa | t50_s | t90_s | pause_ms | range_rejects | busy_rejects | max_active |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| ctd_F2_s191 | 32 | 4 | 128 | 126.8 | 0.9906 |  | 2500 | 2498 | 0.999 |  | 956.3 | 8922 | 0 | 0.03717 | 1 | 0 | 4 | 146 | 943 | 30683 | nan | 146 | 222 | 807.6 | 4007 | 0.6083 | 0.154 | nan | nan | 13.54 | 3.426 | 500.2 | 2.686e+04 | 2639 | 253.1 | 493.3 | 1.084 | 0.004794 | 286.9 | 665.4 | 23.66 | 180.7 | 398.5 | 78.36 | 218.1 | 5.449 | 1.147 | 20.91 | 35.75 | 4.659 | 486 | 943 | 2 |
+| ctd_F2_s192 | 32 | 4 | 128 | 128.2 | 1.002 |  | 2500 | 2497 | 0.9988 |  | 285.2 | 7757 | 0 | 0.03232 | 1 | 0 | 4 | 145 | 911 | 31052 | nan | 145 | 218 | 807.1 | 3925 | 0.6042 | 0.1523 | nan | nan | 13.13 | 3.31 | 480 | 2.595e+04 | 2591 | 252.1 | 519.5 | 1.081 | 0.004707 | 268.7 | 748.5 | 25.45 | 177.4 | 403.8 | 98.76 | 213.9 | 5.534 | 1.148 | 21.11 | 34.87 | 4.102 | 498 | 911 | 2 |
+| ctd_F2_s193 | 32 | 4 | 128 | 127.8 | 0.9984 |  | 2500 | 2498 | 0.999 |  | 184.5 | 6428 | 0 | 0.02678 | 1 | 0 | 4 | 109 | 679 | 31297 | nan | 109 | 211 | 801.3 | 3778 | 0.4542 | 0.08727 | nan | nan | 18.03 | 3.465 | 377.7 | 2.716e+04 | 1958 | 192.2 | 395.2 | 1.079 | 0.00355 | 201.9 | 661.6 | 24.25 | 85.22 | 238.3 | 59.88 | 98.57 | 5.664 | 1.151 | 15.5 | 27.8 | 2.809 | 389 | 679 | 2 |
+| ctd_F2_s194 | 32 | 4 | 128 | 127 | 0.9922 |  | 2500 | 2499 | 0.9996 |  | 276.8 | 7847 | 0 | 0.0327 | 1 | 0 | 4 | 136 | 796 | 30939 | nan | 136 | 226 | 816.1 | 4055 | 0.5667 | 0.1186 | nan | nan | 15.58 | 3.261 | 443.5 | 2.557e+04 | 2429 | 209.3 | 508.7 | 1.074 | 0.00446 | 218.9 | 700.6 | 24.43 | 91.72 | 231.8 | 60.4 | 117.4 | 5.385 | 1.143 | 17.99 | 30.86 | 5.295 | 459 | 796 | 2 |
+| ctd_F2_s195 | 32 | 4 | 128 | 127.5 | 0.9961 |  | 2500 | 2499 | 0.9997 |  | 4966 | 1.388e+04 | 0 | 0.05783 | 1 | 0 | 4 | 118 | 746 | 31109 | nan | 118 | 217 | 813.9 | 3928 | 0.4917 | 0.1046 | nan | nan | 16 | 3.404 | 401.7 | 2.669e+04 | 2109 | 212.7 | 528.8 | 1.072 | 0.003854 | 222.9 | 727.3 | 25.28 | 100.5 | 345.7 | 65.06 | 119.5 | 5.433 | 1.144 | 16.14 | 28.41 | 3.342 | 424 | 746 | 2 |
+| ctd_K116_s191 | 32 | 4 | 128 | 126.8 | 0.9906 |  | 2500 | 2498 | 0.999 |  | 251.7 | 7648 | 0 | 0.03187 | 1 | 0 | 3 | 117 | 64 | 32050 | nan | 117 | 171 | 824.9 | 3370 | 0.4875 | 0.1071 | nan | nan | 18.48 | 4.059 | 475 | 3.182e+04 | 2239 | 219.7 | 439.1 | 1.073 | 0.003841 | 204.3 | 459.2 | 26.13 | 139.3 | 252.6 | 96.59 | 163.6 | 5.252 | 1.138 | 24.31 | 39.69 | 4.725 | 49 | 64 | 2 |
+| ctd_K116_s192 | 32 | 4 | 128 | 128.2 | 1.002 |  | 2500 | 2497 | 0.9988 |  | 167.8 | 6014 | 0 | 0.02506 | 1 | 0 | 3 | 107 | 65 | 32392 | nan | 107 | 169 | 822.2 | 3347 | 0.4458 | 0.08757 | nan | nan | 20.81 | 4.087 | 437.3 | 3.204e+04 | 2111 | 196.4 | 405.7 | 1.072 | 0.003474 | 194.7 | 417.1 | 24.32 | 91.47 | 170.1 | 64.29 | 107 | 5.349 | 1.139 | 19.85 | 36.26 | 3.301 | 53 | 65 | 2 |
+| ctd_K116_s193 | 32 | 4 | 128 | 127.8 | 0.9984 |  | 2500 | 2498 | 0.999 |  | 172 | 6228 | 0 | 0.02595 | 1 | 0 | 3 | 100 | 49 | 32310 | nan | 100 | 166 | 819 | 3242 | 0.4167 | 0.07588 | nan | nan | 21.57 | 3.929 | 392.9 | 3.08e+04 | 1901 | 182.1 | 401.9 | 1.074 | 0.003256 | 180.9 | 491.7 | 22.79 | 74.78 | 201.2 | 58.19 | 85.98 | 5.464 | 1.141 | 20.27 | 37.34 | 4.349 | 51 | 49 | 2 |
+| ctd_K116_s194 | 32 | 4 | 128 | 126.9 | 0.9914 |  | 2500 | 2497 | 0.999 |  | 201.3 | 6745 | 0 | 0.0281 | 1 | 0 | 3 | 110 | 63 | 32139 | nan | 110 | 167 | 821.1 | 3213 | 0.4583 | 0.08511 | nan | nan | 22.56 | 4.19 | 460.9 | 3.285e+04 | 2046 | 185.7 | 372.3 | 1.073 | 0.003608 | 180.4 | 382.6 | 24.21 | 79.12 | 170.4 | 64.74 | 90.18 | 5.472 | 1.139 | 20.8 | 36.87 | 5.492 | 51 | 63 | 2 |
+| ctd_K116_s195 | 32 | 4 | 128 | 127.6 | 0.9969 |  | 2500 | 2500 | 0.9998 |  | 188.7 | 6383 | 0 | 0.02659 | 1 | 0 | 3 | 101 | 65 | 32207 | nan | 101 | 166 | 824.7 | 3339 | 0.4208 | 0.07913 | nan | nan | 21.35 | 4.015 | 405.5 | 3.147e+04 | 1979 | 188 | 396 | 1.07 | 0.003298 | 186.5 | 405.2 | 23.95 | 81.56 | 168.4 | 62.13 | 94.37 | 5.36 | 1.138 | 19.45 | 37.72 | 5.42 | 58 | 65 | 2 |
+| ctd_K95_s191 | 32 | 4 | 128 | 126.8 | 0.9906 |  | 2500 | 2498 | 0.999 |  | 188.7 | 6419 | 0 | 0.02675 | 1 | 0 | 3 | 89 | 42 | 32063 | nan | 89 | 166 | 814.6 | 3215 | 0.3708 | 0.06105 | nan | nan | 22.99 | 3.786 | 336.9 | 2.967e+04 | 1675 | 164.6 | 294.5 | 1.072 | 0.002922 | 162.7 | 301.4 | 24 | 83.99 | 152.5 | 71.66 | 96.47 | 5.473 | 1.143 | 16.63 | 32.5 | 4.57 | 63 | 42 | 2 |
+| ctd_K95_s192 | 32 | 4 | 128 | 128.3 | 1.002 |  | 2500 | 2499 | 0.9997 |  | 192.9 | 6382 | 0 | 0.02659 | 1 | 0 | 3 | 102 | 92 | 32362 | nan | 102 | 165 | 809.2 | 3264 | 0.425 | 0.08607 | nan | nan | 19.86 | 4.022 | 410.2 | 3.153e+04 | 1987 | 202.5 | 433.7 | 1.075 | 0.003311 | 189.7 | 504.8 | 25.2 | 106.6 | 209.3 | 83.03 | 123.7 | 5.604 | 1.146 | 18.68 | 32.23 | 3.307 | 60 | 92 | 2 |
+| ctd_K95_s193 | 32 | 4 | 128 | 127.8 | 0.9984 |  | 2500 | 2497 | 0.999 |  | 197.1 | 6620 | 0 | 0.02758 | 1 | 0 | 4 | 106 | 76 | 32287 | nan | 106 | 174 | 827.6 | 3455 | 0.4417 | 0.08218 | nan | nan | 19.89 | 3.701 | 392.3 | 2.901e+04 | 2060 | 186.1 | 347.3 | 1.069 | 0.003452 | 191.9 | 351.3 | 23.51 | 77.86 | 178.2 | 59.17 | 88.08 | 5.252 | 1.136 | 19.57 | 33.58 | 4.168 | 39 | 76 | 2 |
+| ctd_K95_s194 | 32 | 4 | 128 | 127 | 0.9922 |  | 2500 | 2499 | 0.9996 |  | 184.5 | 6246 | 0 | 0.02603 | 1 | 0 | 3 | 107 | 67 | 32124 | nan | 107 | 174 | 821.2 | 3380 | 0.4458 | 0.07659 | nan | nan | 22.01 | 3.782 | 404.6 | 2.964e+04 | 2011 | 171.8 | 365.8 | 1.071 | 0.003509 | 167.9 | 394.2 | 24.43 | 75.02 | 145.6 | 65.5 | 83.89 | 5.362 | 1.14 | 19.68 | 34.04 | 3.247 | 55 | 67 | 2 |
+| ctd_K95_s195 | 32 | 4 | 128 | 127.6 | 0.9969 |  | 2500 | 2499 | 0.9998 |  | 276.8 | 7853 | 0 | 0.03272 | 1 | 0 | 3 | 123 | 119 | 32112 | nan | 123 | 172 | 829.9 | 3454 | 0.5125 | 0.144 | nan | nan | 14.76 | 4.145 | 509.8 | 3.25e+04 | 2404 | 280.9 | 839 | 1.074 | 0.004017 | 251.7 | 860.6 | 28.4 | 174.7 | 386.9 | 100.9 | 205.5 | 5.312 | 1.135 | 26.14 | 44.61 | 4.346 | 93 | 119 | 2 |
+
+# Appendix C: full paired comparisons (new - base, mean, 95 % CI half-width with t(n-1), per-seed differences)
+
+Produced by scripts/eval/paired_arms.py; DIR:ARM = logs/DIR arm ARM. 'x' as first argument means arms come from different directories.
+
+
+## C: m:A2 - m:A1
+
+### A2 - A1  n=5 seeds ['191', '192', '193', '194', '195']  (95% CI half-width, t=2.776)
+| metric | base | new | diff | CI | per-seed diffs |
+|---|---|---|---|---|---|
+| compactions_all | 216.20 | 222.40 | +6.20 | ±7.31 | +11.0 -1.0 +1.0 +8.0 +12.0 |
+| purged_mb_sum_all | 816.13 | 822.56 | +6.43 | ±6.92 | +14.8 +0.2 +3.1 +5.6 +8.4 |
+| write_mb_sum_all | 3890.94 | 4010.27 | +119.32 | ±78.93 | +83.1 +30.7 +163.7 +129.7 +189.5 |
+| read_amp | 1.08 | 1.07 | -0.01 | ±0.00 | -0.0 -0.0 -0.0 -0.0 -0.0 |
+| slot_util | 0.09 | 0.11 | +0.03 | ±0.02 | +0.0 -0.0 +0.0 +0.0 +0.0 |
+| hold_ms_mean | 145.52 | 204.70 | +59.17 | ±23.46 | +50.2 +46.3 +81.2 +77.7 +40.4 |
+| adm_p50_ms | 73.51 | 123.41 | +49.91 | ±21.07 | +51.7 +40.6 +77.3 +47.6 +32.3 |
+| admitted_lat_p99_ms | 220.84 | 348.76 | +127.91 | ±82.37 | +159.9 +12.3 +141.2 +179.9 +146.2 |
+| nonrr_p50_ms | 23.20 | 22.30 | -0.90 | ±1.79 | -1.5 +0.3 -0.9 +0.6 -2.9 |
+| nonrr_p99_ms | 89.01 | 115.65 | +26.64 | ±19.74 | +23.3 +34.7 +44.4 +28.9 +1.9 |
+| wr_p99_ms | 165.26 | 1226.41 | +1061.16 | ±2516.04 | +4676.6 +402.7 +33.6 +155.2 +37.7 |
+| stopped_ms | 5938.24 | 7740.72 | +1802.48 | ±2487.61 | +5203.0 +1224.2 +671.0 +1809.4 +104.8 |
+| busy | 1244.00 | 776.80 | -467.20 | ±174.58 | -331.0 -638.0 -542.0 -313.0 -512.0 |
+| declines | 30796.40 | 31051.60 | +255.20 | ±249.79 | +41.0 +538.0 +284.0 +83.0 +330.0 |
+| range_rejects | 244.40 | 450.20 | +205.80 | ±88.89 | +279.0 +101.0 +257.0 +222.0 +170.0 |
+| reserve_fails | 0.00 | 0.00 | +0.00 | ±0.00 | +0.0 +0.0 +0.0 +0.0 +0.0 |
+| max_active | 1.00 | 2.00 | +1.00 | ±0.00 | +1.0 +1.0 +1.0 +1.0 +1.0 |
+| trace_n | 216.20 | 222.40 | +6.20 | ±7.31 | +11.0 -1.0 +1.0 +8.0 +12.0 |
+| t50_s | 20.75 | 17.59 | -3.16 | ±3.06 | -0.1 -6.2 -4.4 -1.2 -3.8 |
+| t90_s | 37.53 | 31.24 | -6.30 | ±4.75 | -3.8 -11.9 -6.9 -1.9 -7.1 |
+| by35 | 183.60 | 209.40 | +25.80 | ±11.59 | +23.0 +31.0 +29.0 +11.0 +35.0 |
+| by55 | 210.20 | 218.60 | +8.40 | ±5.73 | +15.0 +4.0 +4.0 +9.0 +10.0 |
+| trace_hold_ms | 160.35 | 247.14 | +86.78 | ±23.51 | +96.4 +64.3 +102.4 +102.6 +68.3 |
+| pause_ms | 0.00 | 4.22 | +4.22 | ±1.91 | +6.6 +4.9 +3.2 +3.5 +2.9 |
+| commit_ms | 160.35 | 247.14 | +86.78 | ±23.51 | +96.4 +64.3 +102.4 +102.6 +68.3 |
+
+
+## C: m:B2 - m:B1
+
+### B2 - B1  n=5 seeds ['191', '192', '193', '194', '195']  (95% CI half-width, t=2.776)
+| metric | base | new | diff | CI | per-seed diffs |
+|---|---|---|---|---|---|
+| compactions_all | 221.80 | 222.40 | +0.60 | ±6.60 | -7.0 +5.0 +4.0 +4.0 -3.0 |
+| purged_mb_sum_all | 818.04 | 815.75 | -2.29 | ±4.57 | -2.7 -5.1 -4.9 +4.0 -2.7 |
+| write_mb_sum_all | 3993.65 | 3968.71 | -24.94 | ±112.40 | -155.0 -20.7 +51.6 +65.9 -66.5 |
+| read_amp | 1.07 | 1.07 | -0.00 | ±0.00 | -0.0 -0.0 -0.0 -0.0 -0.0 |
+| slot_util | 0.06 | 0.08 | +0.02 | ±0.03 | +0.0 +0.0 +0.0 +0.0 +0.1 |
+| hold_ms_mean | 98.69 | 150.80 | +52.11 | ±27.84 | +32.2 +28.9 +56.5 +59.1 +83.8 |
+| adm_p50_ms | 96.82 | 148.11 | +51.29 | ±38.34 | +27.6 +19.5 +52.9 +58.4 +98.1 |
+| admitted_lat_p99_ms | 285.27 | 438.50 | +153.23 | ±220.78 | +131.3 +33.0 +61.8 +75.2 +464.9 |
+| nonrr_p50_ms | 21.91 | 22.82 | +0.90 | ±1.13 | +0.2 +0.6 +2.4 +0.2 +1.2 |
+| nonrr_p99_ms | 87.72 | 101.60 | +13.88 | ±31.29 | -18.2 -6.3 +20.3 +34.5 +39.1 |
+| wr_p99_ms | 214.75 | 1213.83 | +999.08 | ±2320.18 | +8.4 +4.2 -67.1 +763.4 +4286.6 |
+| stopped_ms | 6612.52 | 7988.58 | +1376.06 | ±2677.68 | +180.6 +163.1 -364.9 +2024.5 +4877.0 |
+| busy | 1077.00 | 758.60 | -318.40 | ±109.67 | -392.0 -379.0 -327.0 -170.0 -324.0 |
+| declines | 30974.20 | 31142.20 | +168.00 | ±142.84 | +260.0 +251.0 +225.0 -9.0 +113.0 |
+| range_rejects | 228.00 | 377.80 | +149.80 | ±56.47 | +139.0 +123.0 +98.0 +175.0 +214.0 |
+| reserve_fails | 0.00 | 0.00 | +0.00 | ±0.00 | +0.0 +0.0 +0.0 +0.0 +0.0 |
+| max_active | 1.00 | 2.00 | +1.00 | ±0.00 | +1.0 +1.0 +1.0 +1.0 +1.0 |
+| trace_n | 221.80 | 222.40 | +0.60 | ±6.60 | -7.0 +5.0 +4.0 +4.0 -3.0 |
+| t50_s | 18.93 | 16.62 | -2.31 | ±2.30 | -3.3 -4.4 -2.6 +0.5 -1.7 |
+| t90_s | 34.16 | 28.53 | -5.63 | ±3.37 | -7.4 -7.4 -7.2 -1.1 -5.0 |
+| by35 | 200.00 | 212.80 | +12.80 | ±8.11 | +4.0 +12.0 +21.0 +10.0 +17.0 |
+| by55 | 218.40 | 220.20 | +1.80 | ±4.15 | -4.0 +4.0 +2.0 +3.0 +4.0 |
+| trace_hold_ms | 119.86 | 207.74 | +87.88 | ±27.84 | +73.6 +60.7 +84.6 +105.2 +115.4 |
+| pause_ms | 24.74 | 24.19 | -0.55 | ±5.27 | +2.6 -2.5 -6.9 +3.6 +0.4 |
+| commit_ms | 189.24 | 290.92 | +101.68 | ±41.97 | +75.1 +63.5 +98.1 +130.2 +141.5 |
+
+
+## C: s2:Sk2s2 - s2:Sk1
+
+### Sk2s2 - Sk1  n=5 seeds ['191', '192', '193', '194', '195']  (95% CI half-width, t=2.776)
+| metric | base | new | diff | CI | per-seed diffs |
+|---|---|---|---|---|---|
+| compactions_all | 216.60 | 219.20 | +2.60 | ±11.57 | -12.0 +11.0 +0.0 +10.0 +4.0 |
+| purged_mb_sum_all | 816.90 | 818.40 | +1.50 | ±9.21 | -11.5 +4.6 +4.4 +2.8 +7.1 |
+| write_mb_sum_all | 3961.53 | 4005.49 | +43.96 | ±131.71 | -116.6 +130.6 +65.6 +140.5 -0.3 |
+| read_amp | 1.08 | 1.07 | -0.01 | ±0.01 | +0.0 -0.0 -0.0 -0.0 -0.0 |
+| slot_util | 0.10 | 0.11 | +0.01 | ±0.02 | +0.0 +0.0 +0.0 -0.0 -0.0 |
+| hold_ms_mean | 162.17 | 202.46 | +40.28 | ±33.71 | +77.5 +37.1 +54.9 +7.1 +24.8 |
+| adm_p50_ms | 166.15 | 213.78 | +47.62 | ±37.54 | +83.3 +53.8 +64.4 +5.2 +31.4 |
+| admitted_lat_p99_ms | 499.99 | 659.33 | +159.34 | ±167.69 | +318.8 +152.7 +269.9 +10.0 +45.3 |
+| nonrr_p50_ms | 25.09 | 23.51 | -1.58 | ±1.21 | -2.2 -1.8 -2.3 -1.7 +0.1 |
+| nonrr_p99_ms | 126.38 | 115.38 | -11.00 | ±41.57 | +23.3 -8.8 +10.8 -63.9 -16.4 |
+| wr_p99_ms | 193.78 | 677.80 | +484.02 | ±689.61 | +511.7 +1396.7 +79.7 +432.0 +0.0 |
+| stopped_ms | 6463.66 | 7836.24 | +1372.58 | ±1603.07 | +1460.2 +3459.2 +1040.5 +951.9 -48.9 |
+| busy | 1322.80 | 781.40 | -541.40 | ±136.62 | -396.0 -515.0 -498.0 -677.0 -621.0 |
+| declines | 30695.80 | 31073.00 | +377.20 | ±156.53 | +195.0 +352.0 +345.0 +494.0 +500.0 |
+| range_rejects | 265.80 | 427.40 | +161.60 | ±43.57 | +213.0 +152.0 +153.0 +173.0 +117.0 |
+| reserve_fails | 0.00 | 0.00 | +0.00 | ±0.00 | +0.0 +0.0 +0.0 +0.0 +0.0 |
+| max_active | 1.00 | 2.00 | +1.00 | ±0.00 | +1.0 +1.0 +1.0 +1.0 +1.0 |
+| trace_n | 216.60 | 219.20 | +2.60 | ±11.57 | -12.0 +11.0 +0.0 +10.0 +4.0 |
+| t50_s | 22.35 | 17.84 | -4.50 | ±2.15 | -1.6 -4.8 -4.6 -5.6 -6.0 |
+| t90_s | 40.18 | 30.46 | -9.72 | ±2.75 | -6.5 -9.2 -9.6 -12.5 -10.8 |
+| by35 | 174.40 | 209.40 | +35.00 | ±19.59 | +14.0 +42.0 +36.0 +56.0 +27.0 |
+| by55 | 212.20 | 216.80 | +4.60 | ±12.18 | -10.0 +14.0 +1.0 +13.0 +5.0 |
+| trace_hold_ms | 175.79 | 249.05 | +73.27 | ±34.89 | +117.3 +65.4 +83.2 +51.9 +48.7 |
+| pause_ms | 0.00 | 3.22 | +3.22 | ±0.90 | +3.5 +4.2 +2.9 +3.2 +2.3 |
+| commit_ms | 175.79 | 249.05 | +73.27 | ±34.89 | +117.3 +65.4 +83.2 +51.9 +48.7 |
+
+
+## C: s1:Sp1 - s1:Sp0
+
+### Sp1 - Sp0  n=5 seeds ['191', '192', '193', '194', '195']  (95% CI half-width, t=2.776)
+| metric | base | new | diff | CI | per-seed diffs |
+|---|---|---|---|---|---|
+| compactions_all | 221.60 | 217.00 | -4.60 | ±9.95 | +4.0 -7.0 +0.0 -3.0 -17.0 |
+| purged_mb_sum_all | 819.89 | 816.33 | -3.56 | ±13.52 | +3.2 +6.3 -3.0 -2.5 -21.8 |
+| write_mb_sum_all | 4013.72 | 3936.89 | -76.83 | ±195.73 | +154.2 -75.2 -50.6 -129.5 -283.2 |
+| read_amp | 1.08 | 1.08 | -0.00 | ±0.01 | -0.0 -0.0 +0.0 -0.0 +0.0 |
+| slot_util | 0.10 | 0.09 | -0.01 | ±0.02 | +0.0 -0.0 +0.0 -0.0 -0.0 |
+| hold_ms_mean | 158.62 | 157.20 | -1.42 | ±26.59 | +6.0 -6.6 +25.8 -33.1 +0.8 |
+| adm_p50_ms | 161.04 | 162.84 | +1.80 | ±35.06 | +13.2 -13.8 +41.7 -33.2 +1.2 |
+| admitted_lat_p99_ms | 484.17 | 399.73 | -84.44 | ±173.26 | -168.3 +34.1 -280.8 -54.6 +47.4 |
+| nonrr_p50_ms | 25.30 | 24.76 | -0.54 | ±2.12 | -0.8 -2.4 +1.8 -1.8 +0.5 |
+| nonrr_p99_ms | 110.01 | 100.41 | -9.60 | ±27.75 | -31.7 -15.7 +26.0 -22.9 -3.7 |
+| wr_p99_ms | 200.49 | 196.29 | -4.19 | ±26.04 | -25.2 -21.0 +25.2 -8.4 +8.4 |
+| stopped_ms | 6666.44 | 6517.16 | -149.28 | ±367.47 | -331.9 -490.1 +61.9 -225.1 +238.8 |
+| busy | 1368.00 | 1282.00 | -86.00 | ±142.33 | -120.0 +60.0 +3.0 -218.0 -155.0 |
+| declines | 30611.60 | 30744.20 | +132.60 | ±147.36 | +128.0 -35.0 +90.0 +281.0 +199.0 |
+| range_rejects | 299.80 | 257.80 | -42.00 | ±42.22 | -12.0 -18.0 -93.0 -60.0 -27.0 |
+| reserve_fails | 0.00 | 0.00 | +0.00 | ±0.00 | +0.0 +0.0 +0.0 +0.0 +0.0 |
+| max_active | 1.00 | 1.00 | +0.00 | ±0.00 | +0.0 +0.0 +0.0 +0.0 +0.0 |
+| trace_n | 221.60 | 217.00 | -4.60 | ±9.95 | +4.0 -7.0 +0.0 -3.0 -17.0 |
+| t50_s | 22.77 | 21.32 | -1.45 | ±1.77 | -1.3 +0.5 -1.1 -3.5 -1.8 |
+| t90_s | 40.78 | 39.48 | -1.30 | ±3.59 | -0.3 -0.0 +1.9 -5.7 -2.3 |
+| by35 | 174.80 | 178.00 | +3.20 | ±13.64 | +2.0 -6.0 +1.0 +22.0 -3.0 |
+| by55 | 218.00 | 213.60 | -4.40 | ±9.80 | +4.0 -6.0 -2.0 -1.0 -17.0 |
+| trace_hold_ms | 174.17 | 170.54 | -3.64 | ±18.16 | -2.6 +1.3 +12.7 -27.3 -2.2 |
+| pause_ms | 6.29 | 0.04 | -6.25 | ±2.03 | -5.7 -5.9 -5.6 -9.1 -4.9 |
+| commit_ms | 174.17 | 170.53 | -3.64 | ±18.16 | -2.6 +1.3 +12.7 -27.3 -2.2 |
+
+
+## C: s1:Ap1 - s1:Ap0
+
+### Ap1 - Ap0  n=5 seeds ['191', '192', '193', '194', '195']  (95% CI half-width, t=2.776)
+| metric | base | new | diff | CI | per-seed diffs |
+|---|---|---|---|---|---|
+| compactions_all | 221.40 | 228.20 | +6.80 | ±16.00 | +19.0 -2.0 +11.0 +17.0 -11.0 |
+| purged_mb_sum_all | 821.39 | 823.26 | +1.87 | ±21.82 | +0.1 -11.4 +18.0 +21.3 -18.6 |
+| write_mb_sum_all | 4041.16 | 4140.54 | +99.38 | ±200.02 | +215.6 -94.8 +125.9 +284.2 -33.9 |
+| read_amp | 1.08 | 1.08 | -0.00 | ±0.01 | +0.0 +0.0 -0.0 -0.0 +0.0 |
+| slot_util | 0.10 | 0.10 | +0.00 | ±0.01 | +0.0 -0.0 +0.0 -0.0 -0.0 |
+| hold_ms_mean | 154.83 | 151.81 | -3.02 | ±9.52 | +3.7 -10.8 -9.9 -4.0 +6.0 |
+| adm_p50_ms | 79.86 | 80.82 | +0.96 | ±4.43 | +5.4 -3.9 +0.6 -0.7 +3.3 |
+| admitted_lat_p99_ms | 313.94 | 189.67 | -124.27 | ±49.63 | -121.5 -97.3 -79.8 -139.9 -182.9 |
+| nonrr_p50_ms | 24.72 | 24.73 | +0.01 | ±2.44 | +2.0 -1.5 -2.2 -0.2 +2.0 |
+| nonrr_p99_ms | 98.71 | 96.42 | -2.29 | ±6.72 | +2.8 -5.9 -9.6 +2.5 -1.2 |
+| wr_p99_ms | 192.94 | 197.97 | +5.03 | ±26.14 | +37.7 -16.8 -4.2 +12.6 -4.2 |
+| stopped_ms | 6514.84 | 6577.56 | +62.72 | ±713.44 | +1051.1 -303.6 -282.6 +86.2 -237.5 |
+| busy | 1337.00 | 1375.80 | +38.80 | ±106.93 | +172.0 -32.0 +72.0 +16.0 -34.0 |
+| declines | 30674.00 | 30617.40 | -56.60 | ±146.49 | -244.0 +23.0 -101.0 +1.0 +38.0 |
+| range_rejects | 268.60 | 279.60 | +11.00 | ±38.54 | +53.0 +11.0 +18.0 -34.0 +7.0 |
+| reserve_fails | 0.00 | 0.00 | +0.00 | ±0.00 | +0.0 +0.0 +0.0 +0.0 +0.0 |
+| max_active | 1.00 | 1.00 | +0.00 | ±0.00 | +0.0 +0.0 +0.0 +0.0 +0.0 |
+| trace_n | 221.40 | 228.20 | +6.80 | ±16.00 | +19.0 -2.0 +11.0 +17.0 -11.0 |
+| t50_s | 22.54 | 23.14 | +0.60 | ±2.21 | +3.2 -0.8 +1.6 -0.2 -0.8 |
+| t90_s | 40.64 | 41.47 | +0.84 | ±2.07 | +3.5 -1.0 +0.9 +0.3 +0.5 |
+| by35 | 177.80 | 178.60 | +0.80 | ±5.72 | -5.0 +3.0 +3.0 +6.0 -3.0 |
+| by55 | 215.60 | 222.20 | +6.60 | ±13.79 | +15.0 +6.0 +9.0 +15.0 -12.0 |
+| trace_hold_ms | 169.47 | 165.75 | -3.72 | ±10.94 | +3.3 -9.2 -7.2 -13.2 +7.7 |
+| pause_ms | 6.61 | 0.04 | -6.57 | ±2.43 | -4.9 -5.3 -5.9 -7.0 -9.8 |
+| commit_ms | 169.47 | 165.75 | -3.72 | ±10.94 | +3.3 -9.2 -7.2 -13.2 +7.7 |
+
+
+## C: s1:Bp1 - s1:Bp0
+
+### Bp1 - Bp0  n=5 seeds ['191', '192', '193', '194', '195']  (95% CI half-width, t=2.776)
+| metric | base | new | diff | CI | per-seed diffs |
+|---|---|---|---|---|---|
+| compactions_all | 218.20 | 221.80 | +3.60 | ±11.06 | +7.0 +12.0 +8.0 -11.0 +2.0 |
+| purged_mb_sum_all | 817.05 | 818.40 | +1.35 | ±12.09 | -9.9 +6.5 +15.2 -3.9 -1.2 |
+| write_mb_sum_all | 3941.86 | 4032.60 | +90.74 | ±187.11 | -103.9 +215.3 +268.2 +26.6 +47.5 |
+| read_amp | 1.08 | 1.08 | +0.00 | ±0.00 | +0.0 -0.0 -0.0 +0.0 +0.0 |
+| slot_util | 0.06 | 0.07 | +0.00 | ±0.02 | -0.0 +0.0 +0.0 -0.0 -0.0 |
+| hold_ms_mean | 113.84 | 108.84 | -5.00 | ±14.74 | -16.7 +7.0 +7.1 -5.6 -16.7 |
+| adm_p50_ms | 111.14 | 102.79 | -8.35 | ±11.69 | -19.3 -1.9 +4.1 -10.5 -14.1 |
+| admitted_lat_p99_ms | 367.47 | 302.05 | -65.42 | ±62.04 | -57.4 +2.7 -110.7 -118.0 -43.8 |
+| nonrr_p50_ms | 24.51 | 24.90 | +0.39 | ±1.19 | -0.5 +1.7 +0.4 +0.9 -0.6 |
+| nonrr_p99_ms | 95.29 | 103.10 | +7.82 | ±31.61 | -7.0 +28.2 +38.6 +3.0 -23.7 |
+| wr_p99_ms | 353.16 | 200.49 | -152.67 | ±272.36 | -58.7 -88.1 -541.1 -71.3 -4.2 |
+| stopped_ms | 7789.28 | 6592.88 | -1196.40 | ±734.26 | -1145.5 -1354.0 -1871.2 -1358.4 -252.9 |
+| busy | 1159.00 | 1213.00 | +54.00 | ±156.49 | -53.0 +228.0 +144.0 +2.0 -51.0 |
+| declines | 30871.00 | 30832.80 | -38.20 | ±202.50 | +148.0 -245.0 -169.0 +23.0 +52.0 |
+| range_rejects | 252.80 | 233.40 | -19.40 | ±59.02 | -102.0 +5.0 +17.0 -14.0 -3.0 |
+| reserve_fails | 0.00 | 0.00 | +0.00 | ±0.00 | +0.0 +0.0 +0.0 +0.0 +0.0 |
+| max_active | 1.00 | 1.00 | +0.00 | ±0.00 | +0.0 +0.0 +0.0 +0.0 +0.0 |
+| trace_n | 218.20 | 221.80 | +3.60 | ±11.06 | +7.0 +12.0 +8.0 -11.0 +2.0 |
+| t50_s | 19.91 | 20.59 | +0.68 | ±2.67 | -1.7 +3.6 +2.1 +0.2 -0.9 |
+| t90_s | 35.67 | 36.37 | +0.70 | ±5.24 | -3.8 +5.4 +4.9 -0.3 -2.6 |
+| by35 | 193.00 | 192.80 | -0.20 | ±16.53 | +18.0 -10.0 -11.0 -8.0 +10.0 |
+| by55 | 215.20 | 217.00 | +1.80 | ±9.01 | +3.0 +11.0 +4.0 -9.0 +0.0 |
+| trace_hold_ms | 132.07 | 130.52 | -1.55 | ±15.29 | -17.0 +11.4 +9.0 -0.1 -11.0 |
+| pause_ms | 28.34 | 24.85 | -3.49 | ±5.22 | -5.7 +2.2 -0.3 -7.6 -6.0 |
+| commit_ms | 199.93 | 200.19 | +0.26 | ±23.27 | -21.6 +21.8 +13.5 +3.9 -16.3 |
+
+
+## C: s3:Sp1s2 - s1:Sp1
+
+### Sp1s2 - Sp1  n=5 seeds ['191', '192', '193', '194', '195']  (95% CI half-width, t=2.776)
+| metric | base | new | diff | CI | per-seed diffs |
+|---|---|---|---|---|---|
+| compactions_all | 217.00 | 222.00 | +5.00 | ±8.87 | -2.0 +8.0 +2.0 +1.0 +16.0 |
+| purged_mb_sum_all | 816.33 | 814.04 | -2.29 | ±7.98 | -0.2 -12.2 +0.3 -4.2 +4.9 |
+| write_mb_sum_all | 3936.89 | 4029.05 | +92.16 | ±113.60 | +11.3 +40.0 +146.2 +36.2 +227.0 |
+| read_amp | 1.08 | 1.07 | -0.00 | ±0.00 | -0.0 +0.0 -0.0 -0.0 -0.0 |
+| slot_util | 0.09 | 0.11 | +0.02 | ±0.02 | +0.0 +0.0 +0.0 +0.0 +0.0 |
+| hold_ms_mean | 157.20 | 207.81 | +50.61 | ±24.27 | +55.1 +72.2 +27.0 +33.8 +64.9 |
+| adm_p50_ms | 162.84 | 225.68 | +62.84 | ±23.85 | +59.3 +85.6 +37.5 +54.0 +77.8 |
+| admitted_lat_p99_ms | 399.73 | 601.94 | +202.21 | ±97.58 | +212.3 +201.5 +326.1 +121.9 +149.2 |
+| nonrr_p50_ms | 24.76 | 24.86 | +0.10 | ±2.62 | -1.6 +3.2 -1.6 -0.9 +1.4 |
+| nonrr_p99_ms | 100.41 | 116.12 | +15.71 | ±28.50 | -1.3 +42.4 +8.8 -8.7 +37.3 |
+| wr_p99_ms | 196.29 | 201.33 | +5.03 | ±28.14 | +0.0 +41.9 -16.8 -8.4 +8.4 |
+| stopped_ms | 6517.16 | 6611.66 | +94.50 | ±612.68 | +5.4 +871.7 -108.8 -466.8 +171.0 |
+| busy | 1282.00 | 821.20 | -460.80 | ±154.58 | -400.0 -438.0 -556.0 -611.0 -299.0 |
+| declines | 30744.20 | 31045.40 | +301.20 | ±208.90 | +275.0 +238.0 +401.0 +518.0 +74.0 |
+| range_rejects | 257.80 | 412.40 | +154.60 | ±59.02 | +127.0 +192.0 +153.0 +92.0 +209.0 |
+| reserve_fails | 0.00 | 0.00 | +0.00 | ±0.00 | +0.0 +0.0 +0.0 +0.0 +0.0 |
+| max_active | 1.00 | 2.00 | +1.00 | ±0.00 | +1.0 +1.0 +1.0 +1.0 +1.0 |
+| trace_n | 217.00 | 222.00 | +5.00 | ±8.87 | -2.0 +8.0 +2.0 +1.0 +16.0 |
+| t50_s | 21.32 | 18.06 | -3.26 | ±1.79 | -3.3 -2.6 -3.9 -5.2 -1.3 |
+| t90_s | 39.48 | 30.86 | -8.62 | ±3.97 | -8.8 -6.0 -12.4 -11.0 -4.9 |
+| by35 | 178.00 | 209.00 | +31.00 | ±8.69 | +20.0 +30.0 +39.0 +34.0 +32.0 |
+| by55 | 213.60 | 218.80 | +5.20 | ±9.71 | +0.0 +6.0 +4.0 -2.0 +18.0 |
+| trace_hold_ms | 170.54 | 254.91 | +84.38 | ±23.13 | +85.1 +104.6 +66.0 +65.3 +101.0 |
+| pause_ms | 0.04 | 4.00 | +3.97 | ±2.16 | +2.7 +5.1 +6.5 +2.9 +2.7 |
+| commit_ms | 170.53 | 254.91 | +84.38 | ±23.13 | +85.1 +104.6 +66.0 +65.3 +101.0 |
+
+
+## C: s3:Ap1s2 - s1:Ap1
+
+### Ap1s2 - Ap1  n=5 seeds ['191', '192', '193', '194', '195']  (95% CI half-width, t=2.776)
+| metric | base | new | diff | CI | per-seed diffs |
+|---|---|---|---|---|---|
+| compactions_all | 228.20 | 223.40 | -4.80 | ±7.97 | +1.0 -5.0 -13.0 -9.0 +2.0 |
+| purged_mb_sum_all | 823.26 | 819.99 | -3.27 | ±14.63 | -3.1 +1.8 -17.1 -11.3 +13.3 |
+| write_mb_sum_all | 4140.54 | 4106.95 | -33.59 | ±123.33 | -17.5 +102.4 -145.3 -114.7 +7.1 |
+| read_amp | 1.08 | 1.08 | -0.00 | ±0.01 | +0.0 -0.0 +0.0 +0.0 -0.0 |
+| slot_util | 0.10 | 0.16 | +0.06 | ±0.02 | +0.1 +0.1 +0.0 +0.1 +0.0 |
+| hold_ms_mean | 151.81 | 257.42 | +105.61 | ±21.22 | +123.9 +105.5 +113.3 +107.5 +77.8 |
+| adm_p50_ms | 80.82 | 155.71 | +74.90 | ±10.61 | +82.0 +75.4 +68.0 +84.4 +64.7 |
+| admitted_lat_p99_ms | 189.67 | 403.51 | +213.83 | ±43.24 | +263.8 +191.6 +199.7 +235.1 +179.0 |
+| nonrr_p50_ms | 24.73 | 27.03 | +2.31 | ±1.92 | +3.9 +4.0 +2.0 +1.1 +0.6 |
+| nonrr_p99_ms | 96.42 | 160.65 | +64.23 | ±42.78 | +119.5 +64.6 +65.2 +42.9 +29.0 |
+| wr_p99_ms | 197.97 | 234.04 | +36.07 | ±26.45 | +58.7 +58.7 +12.6 +25.2 +25.2 |
+| stopped_ms | 6577.56 | 7298.56 | +721.00 | ±423.10 | +1116.1 +995.5 +268.6 +563.0 +661.8 |
+| busy | 1375.80 | 983.40 | -392.40 | ±186.09 | -296.0 -255.0 -624.0 -330.0 -457.0 |
+| declines | 30617.40 | 30794.60 | +177.20 | ±191.21 | +48.0 +78.0 +409.0 +90.0 +261.0 |
+| range_rejects | 279.60 | 499.60 | +220.00 | ±38.03 | +247.0 +182.0 +228.0 +249.0 +194.0 |
+| reserve_fails | 0.00 | 0.00 | +0.00 | ±0.00 | +0.0 +0.0 +0.0 +0.0 +0.0 |
+| max_active | 1.00 | 2.00 | +1.00 | ±0.00 | +1.0 +1.0 +1.0 +1.0 +1.0 |
+| trace_n | 228.20 | 223.40 | -4.80 | ±7.97 | +1.0 -5.0 -13.0 -9.0 +2.0 |
+| t50_s | 23.14 | 21.37 | -1.78 | ±2.55 | -0.1 -0.3 -4.3 -0.5 -3.7 |
+| t90_s | 41.47 | 37.02 | -4.45 | ±4.10 | -1.9 -3.2 -7.6 -1.2 -8.3 |
+| by35 | 178.60 | 192.80 | +14.20 | ±14.19 | +7.0 +8.0 +21.0 +4.0 +31.0 |
+| by55 | 222.20 | 219.80 | -2.40 | ±8.17 | +4.0 -6.0 -5.0 -10.0 +5.0 |
+| trace_hold_ms | 165.75 | 300.01 | +134.25 | ±23.37 | +151.6 +145.1 +134.4 +137.3 +102.8 |
+| pause_ms | 0.04 | 4.97 | +4.93 | ±2.11 | +4.6 +4.7 +4.3 +7.8 +3.2 |
+| commit_ms | 165.75 | 300.01 | +134.25 | ±23.37 | +151.6 +145.1 +134.4 +137.3 +102.8 |
+
+
+## C: s3:Bp1s2 - s1:Bp1
+
+### Bp1s2 - Bp1  n=5 seeds ['191', '192', '193', '194', '195']  (95% CI half-width, t=2.776)
+| metric | base | new | diff | CI | per-seed diffs |
+|---|---|---|---|---|---|
+| compactions_all | 221.80 | 218.40 | -3.40 | ±10.56 | -5.0 -11.0 -10.0 +10.0 -1.0 |
+| purged_mb_sum_all | 818.40 | 820.37 | +1.97 | ±14.43 | +9.4 +3.7 -16.0 -1.5 +14.1 |
+| write_mb_sum_all | 4032.60 | 3972.35 | -60.25 | ±190.65 | +85.4 -238.8 -204.7 +76.6 -19.9 |
+| read_amp | 1.08 | 1.07 | -0.01 | ±0.01 | -0.0 -0.0 -0.0 -0.0 -0.0 |
+| slot_util | 0.07 | 0.09 | +0.02 | ±0.02 | +0.0 +0.0 +0.0 +0.0 +0.0 |
+| hold_ms_mean | 108.84 | 165.13 | +56.29 | ±15.88 | +36.5 +64.4 +70.2 +55.8 +54.5 |
+| adm_p50_ms | 102.79 | 160.20 | +57.41 | ±24.67 | +31.1 +77.6 +77.1 +51.3 +50.0 |
+| admitted_lat_p99_ms | 302.05 | 481.32 | +179.27 | ±97.60 | +109.1 +235.5 +271.1 +191.2 +89.5 |
+| nonrr_p50_ms | 24.90 | 25.04 | +0.14 | ±2.07 | -0.6 +1.8 -2.0 +1.9 -0.4 |
+| nonrr_p99_ms | 103.10 | 118.22 | +15.11 | ±31.60 | -2.8 +51.4 -6.5 +32.3 +1.2 |
+| wr_p99_ms | 200.49 | 208.88 | +8.39 | ±39.14 | -21.0 +16.8 -12.6 +58.7 +0.0 |
+| stopped_ms | 6592.88 | 6685.42 | +92.54 | ±804.45 | -490.8 +273.5 -413.4 +1111.5 -18.1 |
+| busy | 1213.00 | 801.40 | -411.60 | ±174.94 | -499.0 -372.0 -575.0 -203.0 -409.0 |
+| declines | 30832.80 | 31112.40 | +279.60 | ±218.29 | +384.0 +192.0 +474.0 +24.0 +324.0 |
+| range_rejects | 233.40 | 368.80 | +135.40 | ±53.73 | +120.0 +191.0 +111.0 +169.0 +86.0 |
+| reserve_fails | 0.00 | 0.00 | +0.00 | ±0.00 | +0.0 +0.0 +0.0 +0.0 +0.0 |
+| max_active | 1.00 | 2.00 | +1.00 | ±0.00 | +1.0 +1.0 +1.0 +1.0 +1.0 |
+| trace_n | 221.80 | 218.40 | -3.40 | ±10.56 | -5.0 -11.0 -10.0 +10.0 -1.0 |
+| t50_s | 20.59 | 17.36 | -3.23 | ±2.61 | -4.7 -2.1 -5.1 -0.1 -4.1 |
+| t90_s | 36.37 | 29.68 | -6.69 | ±2.98 | -8.3 -5.9 -9.5 -3.3 -6.4 |
+| by35 | 192.80 | 209.40 | +16.60 | ±10.67 | +7.0 +16.0 +30.0 +18.0 +12.0 |
+| by55 | 217.00 | 216.00 | -1.00 | ±7.95 | -1.0 -8.0 -6.0 +8.0 +2.0 |
+| trace_hold_ms | 130.52 | 219.66 | +89.14 | ±20.26 | +67.1 +105.0 +99.4 +97.4 +76.8 |
+| pause_ms | 24.85 | 29.23 | +4.38 | ±4.23 | +0.3 +6.3 +3.8 +9.1 +2.4 |
+| commit_ms | 200.19 | 301.41 | +101.23 | ±24.10 | +77.1 +120.6 +111.6 +113.0 +83.8 |
+
+
+## C: s3:Sp1s2 - s2:Sk2s2
+
+### Sp1s2 - Sk2s2  n=5 seeds ['191', '192', '193', '194', '195']  (95% CI half-width, t=2.776)
+| metric | base | new | diff | CI | per-seed diffs |
+|---|---|---|---|---|---|
+| compactions_all | 219.20 | 222.00 | +2.80 | ±9.83 | +12.0 -3.0 +1.0 -6.0 +10.0 |
+| purged_mb_sum_all | 818.40 | 814.04 | -4.36 | ±6.89 | +1.6 -12.5 -2.2 -7.2 -1.4 |
+| write_mb_sum_all | 4005.49 | 4029.05 | +23.56 | ±213.28 | +154.5 -53.7 +35.1 -224.3 +206.3 |
+| read_amp | 1.07 | 1.07 | +0.00 | ±0.01 | -0.0 +0.0 -0.0 +0.0 +0.0 |
+| slot_util | 0.11 | 0.11 | +0.01 | ±0.04 | -0.0 +0.0 -0.0 -0.0 +0.0 |
+| hold_ms_mean | 202.46 | 207.81 | +5.35 | ±32.80 | -28.4 +23.5 -7.8 +0.5 +38.9 |
+| adm_p50_ms | 213.78 | 225.68 | +11.90 | ±34.66 | -27.4 +23.1 -1.7 +18.9 +46.7 |
+| admitted_lat_p99_ms | 659.33 | 601.94 | -57.39 | ±102.95 | -188.9 -2.6 +3.3 -90.5 -8.2 |
+| nonrr_p50_ms | 23.51 | 24.86 | +1.35 | ±2.08 | +0.4 +3.1 +0.8 -0.7 +3.1 |
+| nonrr_p99_ms | 115.38 | 116.12 | +0.74 | ±41.98 | -47.5 +3.0 +5.5 -4.9 +47.5 |
+| wr_p99_ms | 677.80 | 201.33 | -476.47 | ±685.68 | -549.5 -1354.8 -58.7 -461.4 +41.9 |
+| stopped_ms | 7836.24 | 6611.66 | -1224.58 | ±1774.96 | -2264.2 -2649.7 -756.6 -1420.4 +968.0 |
+| busy | 781.40 | 821.20 | +39.80 | ±193.42 | -136.0 +140.0 +25.0 -76.0 +246.0 |
+| declines | 31073.00 | 31045.40 | -27.60 | ±302.69 | +215.0 -166.0 +25.0 +163.0 -375.0 |
+| range_rejects | 427.40 | 412.40 | -15.00 | ±109.85 | -91.0 +29.0 -51.0 -81.0 +119.0 |
+| reserve_fails | 0.00 | 0.00 | +0.00 | ±0.00 | +0.0 +0.0 +0.0 +0.0 +0.0 |
+| max_active | 2.00 | 2.00 | +0.00 | ±0.00 | +0.0 +0.0 +0.0 +0.0 +0.0 |
+| trace_n | 219.20 | 222.00 | +2.80 | ±9.83 | +12.0 -3.0 +1.0 -6.0 +10.0 |
+| t50_s | 17.84 | 18.06 | +0.22 | ±3.93 | -3.1 +2.6 -0.3 -2.4 +4.3 |
+| t90_s | 30.46 | 30.86 | +0.40 | ±5.08 | -4.6 +3.6 -0.6 -1.8 +5.5 |
+| by35 | 209.40 | 209.00 | -0.40 | ±12.71 | +14.0 -12.0 +0.0 -8.0 +4.0 |
+| by55 | 216.80 | 218.80 | +2.00 | ±11.28 | +12.0 -6.0 +0.0 -7.0 +11.0 |
+| trace_hold_ms | 249.05 | 254.91 | +5.86 | ±45.79 | -41.8 +34.2 -5.4 -8.6 +50.9 |
+| pause_ms | 3.22 | 4.00 | +0.79 | ±2.15 | -0.8 +0.9 +3.6 -0.3 +0.5 |
+| commit_ms | 249.05 | 254.91 | +5.86 | ±45.79 | -41.8 +34.2 -5.4 -8.6 +50.9 |
+
+
+## C: t:Sk3 - s2:Sk2s2
+
+### Sk3 - Sk2s2  n=5 seeds ['191', '192', '193', '194', '195']  (95% CI half-width, t=2.776)
+| metric | base | new | diff | CI | per-seed diffs |
+|---|---|---|---|---|---|
+| compactions_all | 219.20 | 223.60 | +4.40 | ±7.22 | +14.0 +3.0 +5.0 -1.0 +1.0 |
+| purged_mb_sum_all | 818.40 | 814.81 | -3.59 | ±9.22 | +4.0 +3.0 -13.4 -8.4 -3.2 |
+| write_mb_sum_all | 4005.49 | 4007.92 | +2.43 | ±187.16 | +116.1 +149.4 -3.2 -234.2 -16.0 |
+| read_amp | 1.07 | 1.07 | -0.00 | ±0.01 | -0.0 -0.0 +0.0 +0.0 +0.0 |
+| slot_util | 0.11 | 0.12 | +0.02 | ±0.08 | -0.0 -0.0 -0.0 +0.0 +0.1 |
+| hold_ms_mean | 202.46 | 257.82 | +55.37 | ±99.88 | -23.3 -3.4 +35.6 +92.1 +175.8 |
+| adm_p50_ms | 213.78 | 278.37 | +64.59 | ±129.70 | -21.7 -19.3 +30.9 +106.2 +226.8 |
+| admitted_lat_p99_ms | 659.33 | 753.17 | +93.83 | ±404.63 | -213.6 -29.1 -138.8 +281.5 +569.2 |
+| nonrr_p50_ms | 23.51 | 24.18 | +0.67 | ±4.30 | -0.1 -3.4 -1.3 +2.6 +5.5 |
+| nonrr_p99_ms | 115.38 | 126.14 | +10.76 | ±116.96 | -50.8 -62.4 -38.2 +43.1 +162.2 |
+| wr_p99_ms | 677.80 | 533.52 | -144.28 | ±1368.59 | -570.4 -1338.0 -83.9 -373.3 +1644.2 |
+| stopped_ms | 7836.24 | 7788.88 | -47.36 | ±4021.92 | -2585.2 -2721.1 -922.5 +862.7 +5129.3 |
+| busy | 781.40 | 520.40 | -261.00 | ±253.85 | -494.0 -329.0 -303.0 -244.0 +65.0 |
+| declines | 31073.00 | 31212.00 | +139.00 | ±403.78 | +453.0 +297.0 +215.0 +133.0 -403.0 |
+| range_rejects | 427.40 | 545.00 | +117.60 | ±158.77 | +27.0 +29.0 +83.0 +112.0 +337.0 |
+| reserve_fails | 0.00 | 0.00 | +0.00 | ±0.00 | +0.0 +0.0 +0.0 +0.0 +0.0 |
+| max_active | 2.00 | 3.00 | +1.00 | ±0.00 | +1.0 +1.0 +1.0 +1.0 +1.0 |
+| trace_n | 219.20 | 223.60 | +4.40 | ±7.22 | +14.0 +3.0 +5.0 -1.0 +1.0 |
+| t50_s | 17.84 | 15.39 | -2.46 | ±5.22 | -6.5 -4.1 -3.5 -2.8 +4.6 |
+| t90_s | 30.46 | 27.15 | -3.31 | ±6.98 | -8.9 -6.4 -4.8 -2.3 +5.8 |
+| by35 | 209.40 | 214.40 | +5.00 | ±11.55 | +15.0 +8.0 +10.0 +1.0 -9.0 |
+| by55 | 216.80 | 219.60 | +2.80 | ±3.33 | +7.0 +3.0 +3.0 +1.0 +0.0 |
+| trace_hold_ms | 249.05 | 326.61 | +77.56 | ±102.63 | -7.5 +31.7 +56.3 +99.1 +208.2 |
+| pause_ms | 3.22 | 6.12 | +2.91 | ±1.38 | +1.7 +2.2 +2.6 +3.6 +4.5 |
+| commit_ms | 249.05 | 326.61 | +77.56 | ±102.63 | -7.5 +31.7 +56.3 +99.1 +208.2 |
+
+
+## C: t:Sk4 - s2:Sk2s2
+
+### Sk4 - Sk2s2  n=5 seeds ['191', '192', '193', '194', '195']  (95% CI half-width, t=2.776)
+| metric | base | new | diff | CI | per-seed diffs |
+|---|---|---|---|---|---|
+| compactions_all | 219.20 | 217.40 | -1.80 | ±9.75 | +7.0 -14.0 +1.0 -4.0 +1.0 |
+| purged_mb_sum_all | 818.40 | 814.81 | -3.58 | ±12.41 | +6.3 -17.6 -8.1 -4.2 +5.6 |
+| write_mb_sum_all | 4005.49 | 3896.97 | -108.52 | ±160.50 | +0.6 -290.2 -72.5 -190.2 +9.7 |
+| read_amp | 1.07 | 1.07 | -0.00 | ±0.01 | -0.0 +0.0 -0.0 -0.0 +0.0 |
+| slot_util | 0.11 | 0.11 | +0.00 | ±0.09 | -0.0 -0.0 -0.0 +0.0 +0.1 |
+| hold_ms_mean | 202.46 | 269.97 | +67.51 | ±111.46 | +4.0 +26.9 +9.9 +77.1 +219.7 |
+| adm_p50_ms | 213.78 | 277.81 | +64.03 | ±135.52 | -24.7 -2.0 +6.6 +100.7 +239.5 |
+| admitted_lat_p99_ms | 659.33 | 803.48 | +144.14 | ±516.29 | -152.2 -46.8 -37.2 +84.1 +872.8 |
+| nonrr_p50_ms | 23.51 | 23.31 | -0.21 | ±3.50 | -2.7 -2.3 -1.7 +3.1 +2.6 |
+| nonrr_p99_ms | 115.38 | 113.84 | -1.54 | ±123.78 | -72.0 -58.4 -66.7 +28.3 +161.1 |
+| wr_p99_ms | 677.80 | 1146.72 | +468.92 | ±3066.99 | -574.6 -1409.3 -58.7 -411.0 +4798.3 |
+| stopped_ms | 7836.24 | 7953.78 | +117.54 | ±5448.84 | -2695.7 -3524.4 -685.2 -54.4 +7547.4 |
+| busy | 781.40 | 345.60 | -435.80 | ±199.05 | -609.0 -441.0 -512.0 -440.0 -177.0 |
+| declines | 31073.00 | 31335.40 | +262.40 | ±395.92 | +536.0 +359.0 +431.0 +266.0 -280.0 |
+| range_rejects | 427.40 | 602.60 | +175.20 | ±202.21 | +66.0 +96.0 +80.0 +178.0 +456.0 |
+| reserve_fails | 0.00 | 0.00 | +0.00 | ±0.00 | +0.0 +0.0 +0.0 +0.0 +0.0 |
+| max_active | 2.00 | 4.00 | +2.00 | ±0.00 | +2.0 +2.0 +2.0 +2.0 +2.0 |
+| trace_n | 219.20 | 217.40 | -1.80 | ±9.75 | +7.0 -14.0 +1.0 -4.0 +1.0 |
+| t50_s | 17.84 | 13.86 | -3.99 | ±4.89 | -7.5 -4.7 -5.9 -4.7 +2.8 |
+| t90_s | 30.46 | 25.16 | -5.30 | ±7.13 | -9.2 -7.3 -9.8 -4.6 +4.3 |
+| by35 | 209.40 | 209.60 | +0.20 | ±11.79 | +12.0 -10.0 +8.0 -2.0 -7.0 |
+| by55 | 216.80 | 213.20 | -3.60 | ±9.23 | +1.0 -16.0 +2.0 -5.0 +0.0 |
+| trace_hold_ms | 249.05 | 383.90 | +134.85 | ±112.15 | +61.5 +111.7 +77.3 +135.8 +287.9 |
+| pause_ms | 3.22 | 7.95 | +4.73 | ±2.27 | +2.3 +4.5 +5.6 +4.1 +7.2 |
+| commit_ms | 249.05 | 383.90 | +134.85 | ±112.15 | +61.5 +111.7 +77.3 +135.8 +287.9 |
+
+
+## C: t:Sk4 - t:Sk3
+
+### Sk4 - Sk3  n=5 seeds ['191', '192', '193', '194', '195']  (95% CI half-width, t=2.776)
+| metric | base | new | diff | CI | per-seed diffs |
+|---|---|---|---|---|---|
+| compactions_all | 223.60 | 217.40 | -6.20 | ±8.11 | -7.0 -17.0 -4.0 -3.0 +0.0 |
+| purged_mb_sum_all | 814.81 | 814.81 | +0.01 | ±14.64 | +2.3 -20.6 +5.3 +4.2 +8.9 |
+| write_mb_sum_all | 4007.92 | 3896.97 | -110.95 | ±242.39 | -115.6 -439.6 -69.3 +44.0 +25.7 |
+| read_amp | 1.07 | 1.07 | -0.00 | ±0.01 | -0.0 +0.0 -0.0 -0.0 -0.0 |
+| slot_util | 0.12 | 0.11 | -0.01 | ±0.02 | -0.0 -0.0 -0.0 -0.0 +0.0 |
+| hold_ms_mean | 257.82 | 269.97 | +12.14 | ±37.92 | +27.3 +30.3 -25.7 -15.0 +43.8 |
+| adm_p50_ms | 278.37 | 277.81 | -0.56 | ±20.48 | -3.0 +17.3 -24.3 -5.5 +12.7 |
+| admitted_lat_p99_ms | 753.17 | 803.48 | +50.31 | ±226.27 | +61.4 -17.6 +101.6 -197.4 +303.6 |
+| nonrr_p50_ms | 24.18 | 23.31 | -0.88 | ±2.25 | -2.6 +1.1 -0.4 +0.5 -2.9 |
+| nonrr_p99_ms | 126.14 | 113.84 | -12.30 | ±16.81 | -21.1 +3.9 -28.4 -14.8 -1.1 |
+| wr_p99_ms | 533.52 | 1146.72 | +613.21 | ±1763.96 | -4.2 -71.3 +25.2 -37.7 +3154.1 |
+| stopped_ms | 7788.88 | 7953.78 | +164.90 | ±1673.23 | -110.5 -803.3 +237.3 -917.1 +2418.1 |
+| busy | 520.40 | 345.60 | -174.80 | ±72.53 | -115.0 -112.0 -209.0 -196.0 -242.0 |
+| declines | 31212.00 | 31335.40 | +123.40 | ±73.63 | +83.0 +62.0 +216.0 +133.0 +123.0 |
+| range_rejects | 545.00 | 602.60 | +57.60 | ±55.34 | +39.0 +67.0 -3.0 +66.0 +119.0 |
+| reserve_fails | 0.00 | 0.00 | +0.00 | ±0.00 | +0.0 +0.0 +0.0 +0.0 +0.0 |
+| max_active | 3.00 | 4.00 | +1.00 | ±0.00 | +1.0 +1.0 +1.0 +1.0 +1.0 |
+| trace_n | 223.60 | 217.40 | -6.20 | ±8.11 | -7.0 -17.0 -4.0 -3.0 +0.0 |
+| t50_s | 15.39 | 13.86 | -1.53 | ±0.93 | -0.9 -0.6 -2.4 -1.8 -1.9 |
+| t90_s | 27.15 | 25.16 | -1.99 | ±2.29 | -0.3 -0.9 -5.0 -2.3 -1.5 |
+| by35 | 214.40 | 209.60 | -4.80 | ±9.51 | -3.0 -18.0 -2.0 -3.0 +2.0 |
+| by55 | 219.60 | 213.20 | -6.40 | ±9.40 | -6.0 -19.0 -1.0 -6.0 +0.0 |
+| trace_hold_ms | 326.61 | 383.90 | +57.29 | ±33.36 | +69.1 +79.9 +21.0 +36.8 +79.7 |
+| pause_ms | 6.12 | 7.95 | +1.82 | ±1.45 | +0.6 +2.3 +3.0 +0.5 +2.7 |
+| commit_ms | 326.61 | 383.90 | +57.29 | ±33.36 | +69.1 +79.9 +21.0 +36.8 +79.7 |
+
+
+## C: v:Sp1s3 - s3:Sp1s2
+
+### Sp1s3 - Sp1s2  n=5 seeds ['191', '192', '193', '194', '195']  (95% CI half-width, t=2.776)
+| metric | base | new | diff | CI | per-seed diffs |
+|---|---|---|---|---|---|
+| compactions_all | 222.00 | 221.60 | -0.40 | ±11.33 | -8.0 +12.0 -3.0 +6.0 -9.0 |
+| purged_mb_sum_all | 814.04 | 816.22 | +2.18 | ±9.03 | +2.7 +14.6 -3.1 -0.9 -2.3 |
+| write_mb_sum_all | 4029.05 | 3999.30 | -29.75 | ±268.05 | -221.2 +308.9 -123.0 +55.0 -168.5 |
+| read_amp | 1.07 | 1.07 | -0.00 | ±0.01 | -0.0 -0.0 +0.0 +0.0 +0.0 |
+| slot_util | 0.11 | 0.13 | +0.02 | ±0.05 | -0.0 -0.0 +0.0 +0.1 +0.1 |
+| hold_ms_mean | 207.81 | 260.27 | +52.46 | ±74.94 | -4.3 -17.6 +68.3 +102.9 +112.9 |
+| adm_p50_ms | 225.68 | 290.18 | +64.50 | ±100.85 | -13.6 -28.7 +87.3 +132.8 +144.7 |
+| admitted_lat_p99_ms | 601.94 | 806.09 | +204.14 | ±272.40 | +22.4 +3.2 +137.5 +345.6 +511.9 |
+| nonrr_p50_ms | 24.86 | 25.01 | +0.15 | ±4.86 | -1.7 -5.3 +0.8 +5.2 +1.6 |
+| nonrr_p99_ms | 116.12 | 146.90 | +30.78 | ±81.66 | -23.5 -53.3 +55.9 +98.9 +75.8 |
+| wr_p99_ms | 201.33 | 198.81 | -2.52 | ±61.79 | -41.9 -67.1 +16.8 +50.3 +29.4 |
+| stopped_ms | 6611.66 | 6552.78 | -58.88 | ±1320.48 | -810.5 -1412.6 +38.5 +1171.4 +718.8 |
+| busy | 821.20 | 560.60 | -260.60 | ±149.22 | -317.0 -402.0 -269.0 -76.0 -239.0 |
+| declines | 31045.40 | 31149.80 | +104.40 | ±230.23 | +224.0 +325.0 +83.0 -163.0 +53.0 |
+| range_rejects | 412.40 | 569.00 | +156.60 | ±87.44 | +101.0 +65.0 +189.0 +233.0 +195.0 |
+| reserve_fails | 0.00 | 0.00 | +0.00 | ±0.00 | +0.0 +0.0 +0.0 +0.0 +0.0 |
+| max_active | 2.00 | 3.00 | +1.00 | ±0.00 | +1.0 +1.0 +1.0 +1.0 +1.0 |
+| trace_n | 222.00 | 221.60 | -0.40 | ±11.33 | -8.0 +12.0 -3.0 +6.0 -9.0 |
+| t50_s | 18.06 | 16.34 | -1.72 | ±2.37 | -3.3 -4.1 -1.1 +0.6 -0.7 |
+| t90_s | 30.86 | 28.45 | -2.41 | ±4.37 | -4.5 -7.5 -1.0 +1.2 -0.3 |
+| by35 | 209.00 | 213.60 | +4.60 | ±17.15 | -2.0 +26.0 +2.0 +8.0 -11.0 |
+| by55 | 218.80 | 218.00 | -0.80 | ±14.11 | -10.0 +15.0 -1.0 +5.0 -13.0 |
+| trace_hold_ms | 254.91 | 338.48 | +83.57 | ±67.96 | +38.0 +13.7 +103.9 +124.4 +137.8 |
+| pause_ms | 4.00 | 11.20 | +7.19 | ±3.67 | +4.5 +4.4 +6.5 +10.5 +10.1 |
+| commit_ms | 254.91 | 338.48 | +83.57 | ±67.96 | +38.0 +13.7 +103.9 +124.4 +137.8 |
+
+
+## C: v:Sp1s4 - s3:Sp1s2
+
+### Sp1s4 - Sp1s2  n=5 seeds ['191', '192', '193', '194', '195']  (95% CI half-width, t=2.776)
+| metric | base | new | diff | CI | per-seed diffs |
+|---|---|---|---|---|---|
+| compactions_all | 222.00 | 219.40 | -2.60 | ±4.78 | -8.0 -3.0 -4.0 +2.0 +0.0 |
+| purged_mb_sum_all | 814.04 | 811.01 | -3.03 | ±8.92 | -5.9 +6.0 -3.8 +1.4 -12.8 |
+| write_mb_sum_all | 4029.05 | 3957.84 | -71.21 | ±119.96 | -138.8 +20.4 -180.2 +38.0 -95.4 |
+| read_amp | 1.07 | 1.08 | +0.00 | ±0.01 | +0.0 -0.0 +0.0 +0.0 +0.0 |
+| slot_util | 0.11 | 0.19 | +0.08 | ±0.12 | -0.0 -0.0 +0.1 +0.2 +0.2 |
+| hold_ms_mean | 207.81 | 358.21 | +150.41 | ±147.35 | +26.4 +23.6 +193.7 +226.9 +281.4 |
+| adm_p50_ms | 225.68 | 415.28 | +189.60 | ±192.83 | +43.2 +6.0 +262.7 +278.9 +357.1 |
+| admitted_lat_p99_ms | 601.94 | 1211.75 | +609.80 | ±713.73 | +344.5 +154.9 +397.7 +544.5 +1607.5 |
+| nonrr_p50_ms | 24.86 | 25.97 | +1.11 | ±3.26 | -0.5 -2.5 +3.6 +3.6 +1.4 |
+| nonrr_p99_ms | 116.12 | 222.94 | +106.81 | ±175.64 | -15.3 -43.4 +126.1 +162.0 +304.7 |
+| wr_p99_ms | 201.33 | 223.14 | +21.81 | ±77.71 | -33.6 -50.3 +46.1 +46.1 +100.7 |
+| stopped_ms | 6611.66 | 6843.74 | +232.08 | ±1192.47 | -492.6 -1088.8 +1009.2 +788.0 +944.6 |
+| busy | 821.20 | 449.40 | -371.80 | ±191.49 | -449.0 -585.0 -330.0 -173.0 -322.0 |
+| declines | 31045.40 | 31072.20 | +26.80 | ±382.61 | +268.0 +425.0 -71.0 -303.0 -185.0 |
+| range_rejects | 412.40 | 760.00 | +347.60 | ±200.09 | +189.0 +163.0 +405.0 +474.0 +507.0 |
+| reserve_fails | 0.00 | 0.00 | +0.00 | ±0.00 | +0.0 +0.0 +0.0 +0.0 +0.0 |
+| max_active | 2.00 | 4.00 | +2.00 | ±0.00 | +2.0 +2.0 +2.0 +2.0 +2.0 |
+| trace_n | 222.00 | 219.40 | -2.60 | ±4.78 | -8.0 -3.0 -4.0 +2.0 +0.0 |
+| t50_s | 18.06 | 17.64 | -0.42 | ±4.69 | -3.4 -5.4 +1.1 +3.1 +2.5 |
+| t90_s | 30.86 | 30.37 | -0.49 | ±7.45 | -4.5 -8.8 +1.5 +4.4 +5.1 |
+| by35 | 209.00 | 203.80 | -5.20 | ±14.62 | -4.0 +12.0 -8.0 -5.0 -21.0 |
+| by55 | 218.80 | 215.60 | -3.20 | ±6.99 | -12.0 +1.0 -5.0 +2.0 -2.0 |
+| trace_hold_ms | 254.91 | 478.52 | +223.60 | ±127.17 | +122.9 +104.5 +268.3 +298.5 +323.8 |
+| pause_ms | 4.00 | 19.04 | +15.03 | ±3.75 | +10.8 +13.3 +16.8 +15.8 +18.5 |
+| commit_ms | 254.91 | 478.52 | +223.60 | ±127.17 | +122.9 +104.5 +268.3 +298.5 +323.8 |
+
+
+## C: v:Sp1s4 - v:Sp1s3
+
+### Sp1s4 - Sp1s3  n=5 seeds ['191', '192', '193', '194', '195']  (95% CI half-width, t=2.776)
+| metric | base | new | diff | CI | per-seed diffs |
+|---|---|---|---|---|---|
+| compactions_all | 221.60 | 219.40 | -2.20 | ±10.73 | +0.0 -15.0 -1.0 -4.0 +9.0 |
+| purged_mb_sum_all | 816.22 | 811.01 | -5.21 | ±7.00 | -8.6 -8.5 -0.7 +2.3 -10.5 |
+| write_mb_sum_all | 3999.30 | 3957.84 | -41.46 | ±186.60 | +82.5 -288.5 -57.2 -17.0 +73.1 |
+| read_amp | 1.07 | 1.08 | +0.00 | ±0.00 | +0.0 +0.0 +0.0 +0.0 +0.0 |
+| slot_util | 0.13 | 0.19 | +0.06 | ±0.07 | +0.0 +0.0 +0.1 +0.1 +0.1 |
+| hold_ms_mean | 260.27 | 358.21 | +97.95 | ±73.87 | +30.6 +41.2 +125.4 +124.0 +168.5 |
+| adm_p50_ms | 290.18 | 415.28 | +125.10 | ±95.02 | +56.8 +34.7 +175.5 +146.1 +212.4 |
+| admitted_lat_p99_ms | 806.09 | 1211.75 | +405.66 | ±485.39 | +322.1 +151.6 +260.2 +198.9 +1095.6 |
+| nonrr_p50_ms | 25.01 | 25.97 | +0.97 | ±2.40 | +1.2 +2.8 +2.7 -1.7 -0.3 |
+| nonrr_p99_ms | 146.90 | 222.94 | +76.03 | ±111.99 | +8.1 +9.9 +70.2 +63.1 +228.9 |
+| wr_p99_ms | 198.81 | 223.14 | +24.33 | ±35.96 | +8.4 +16.8 +29.4 -4.2 +71.3 |
+| stopped_ms | 6552.78 | 6843.74 | +290.96 | ±596.31 | +317.9 +323.8 +970.7 -383.4 +225.8 |
+| busy | 560.60 | 449.40 | -111.20 | ±59.23 | -132.0 -183.0 -61.0 -97.0 -83.0 |
+| declines | 31149.80 | 31072.20 | -77.60 | ±177.52 | +44.0 +100.0 -154.0 -140.0 -238.0 |
+| range_rejects | 569.00 | 760.00 | +191.00 | ±119.44 | +88.0 +98.0 +216.0 +241.0 +312.0 |
+| reserve_fails | 0.00 | 0.00 | +0.00 | ±0.00 | +0.0 +0.0 +0.0 +0.0 +0.0 |
+| max_active | 3.00 | 4.00 | +1.00 | ±0.00 | +1.0 +1.0 +1.0 +1.0 +1.0 |
+| trace_n | 221.60 | 219.40 | -2.20 | ±10.73 | +0.0 -15.0 -1.0 -4.0 +9.0 |
+| t50_s | 16.34 | 17.64 | +1.30 | ±2.40 | -0.1 -1.4 +2.3 +2.5 +3.2 |
+| t90_s | 28.45 | 30.37 | +1.93 | ±3.29 | -0.0 -1.3 +2.5 +3.2 +5.3 |
+| by35 | 213.60 | 203.80 | -9.80 | ±5.85 | -2.0 -14.0 -10.0 -13.0 -10.0 |
+| by55 | 218.00 | 215.60 | -2.40 | ±11.06 | -2.0 -14.0 -4.0 -3.0 +11.0 |
+| trace_hold_ms | 338.48 | 478.52 | +140.03 | ±59.94 | +84.9 +90.8 +164.4 +174.0 +186.0 |
+| pause_ms | 11.20 | 19.04 | +7.84 | ±2.51 | +6.3 +8.9 +10.3 +5.3 +8.4 |
+| commit_ms | 338.48 | 478.52 | +140.03 | ±59.94 | +84.9 +90.8 +164.4 +174.0 +186.0 |
+
+
+## C: v:Sp1s3 - t:Sk3
+
+### Sp1s3 - Sk3  n=5 seeds ['191', '192', '193', '194', '195']  (95% CI half-width, t=2.776)
+| metric | base | new | diff | CI | per-seed diffs |
+|---|---|---|---|---|---|
+| compactions_all | 223.60 | 221.60 | -2.00 | ±8.00 | -10.0 +6.0 -7.0 +1.0 +0.0 |
+| purged_mb_sum_all | 814.81 | 816.22 | +1.41 | ±4.66 | +0.3 -1.0 +8.1 +0.2 -0.5 |
+| write_mb_sum_all | 4007.92 | 3999.30 | -8.62 | ±150.21 | -182.9 +105.8 -84.8 +64.9 +53.8 |
+| read_amp | 1.07 | 1.07 | +0.00 | ±0.00 | -0.0 +0.0 -0.0 +0.0 +0.0 |
+| slot_util | 0.12 | 0.13 | +0.01 | ±0.03 | -0.0 +0.0 +0.0 +0.0 -0.0 |
+| hold_ms_mean | 257.82 | 260.27 | +2.44 | ±23.80 | -9.4 +9.4 +24.9 +11.3 -24.0 |
+| adm_p50_ms | 278.37 | 290.18 | +11.81 | ±48.73 | -19.3 +13.6 +54.6 +45.4 -35.4 |
+| admitted_lat_p99_ms | 753.17 | 806.09 | +52.92 | ±166.91 | +47.1 +29.7 +279.7 -26.4 -65.5 |
+| nonrr_p50_ms | 24.18 | 25.01 | +0.82 | ±2.23 | -1.2 +1.2 +3.0 +2.0 -0.8 |
+| nonrr_p99_ms | 126.14 | 146.90 | +20.76 | ±69.19 | -20.1 +12.1 +99.7 +50.9 -38.8 |
+| wr_p99_ms | 533.52 | 198.81 | -334.71 | ±861.10 | -21.0 -83.9 +41.9 -37.7 -1572.9 |
+| stopped_ms | 7788.88 | 6552.78 | -1236.10 | ±1703.02 | -489.5 -1341.2 +204.4 -1111.7 -3442.5 |
+| busy | 520.40 | 560.60 | +40.20 | ±71.85 | +41.0 +67.0 +59.0 +92.0 -58.0 |
+| declines | 31212.00 | 31149.80 | -62.20 | ±117.11 | -14.0 -138.0 -107.0 -133.0 +81.0 |
+| range_rejects | 545.00 | 569.00 | +24.00 | ±51.14 | -17.0 +65.0 +55.0 +40.0 -23.0 |
+| reserve_fails | 0.00 | 0.00 | +0.00 | ±0.00 | +0.0 +0.0 +0.0 +0.0 +0.0 |
+| max_active | 3.00 | 3.00 | +0.00 | ±0.00 | +0.0 +0.0 +0.0 +0.0 +0.0 |
+| trace_n | 223.60 | 221.60 | -2.00 | ±8.00 | -10.0 +6.0 -7.0 +1.0 +0.0 |
+| t50_s | 15.39 | 16.34 | +0.95 | ±1.79 | +0.2 +2.6 +2.0 +1.0 -1.0 |
+| t90_s | 27.15 | 28.45 | +1.30 | ±2.06 | -0.2 +2.5 +3.2 +1.7 -0.6 |
+| by35 | 214.40 | 213.60 | -0.80 | ±6.53 | -3.0 +6.0 -8.0 -1.0 +2.0 |
+| by55 | 219.60 | 218.00 | -1.60 | ±5.45 | -5.0 +6.0 -4.0 -3.0 -2.0 |
+| trace_hold_ms | 326.61 | 338.48 | +11.87 | ±27.84 | +3.8 +16.1 +42.2 +16.7 -19.5 |
+| pause_ms | 6.12 | 11.20 | +5.07 | ±2.96 | +2.0 +3.1 +7.5 +6.7 +6.1 |
+| commit_ms | 326.61 | 338.48 | +11.87 | ±27.84 | +3.8 +16.1 +42.2 +16.7 -19.5 |
+
+
+## C: v:Sp1s4 - t:Sk4
+
+### Sp1s4 - Sk4  n=5 seeds ['191', '192', '193', '194', '195']  (95% CI half-width, t=2.776)
+| metric | base | new | diff | CI | per-seed diffs |
+|---|---|---|---|---|---|
+| compactions_all | 217.40 | 219.40 | +2.00 | ±7.60 | -3.0 +8.0 -4.0 +0.0 +9.0 |
+| purged_mb_sum_all | 814.81 | 811.01 | -3.81 | ±14.79 | -10.6 +11.1 +2.1 -1.7 -19.9 |
+| write_mb_sum_all | 3896.97 | 3957.84 | +60.87 | ±156.09 | +15.1 +256.9 -72.7 +3.9 +101.1 |
+| read_amp | 1.07 | 1.08 | +0.01 | ±0.01 | +0.0 -0.0 +0.0 +0.0 +0.0 |
+| slot_util | 0.11 | 0.19 | +0.08 | ±0.08 | +0.0 +0.0 +0.2 +0.1 +0.1 |
+| hold_ms_mean | 269.97 | 358.21 | +88.25 | ±98.57 | -6.0 +20.3 +176.0 +150.3 +100.7 |
+| adm_p50_ms | 277.81 | 415.28 | +137.47 | ±122.08 | +40.4 +31.1 +254.4 +197.0 +164.3 |
+| admitted_lat_p99_ms | 803.48 | 1211.75 | +408.27 | ±246.38 | +307.8 +199.0 +438.3 +369.8 +726.5 |
+| nonrr_p50_ms | 23.31 | 25.97 | +2.67 | ±2.83 | +2.7 +2.9 +6.1 -0.2 +1.8 |
+| nonrr_p99_ms | 113.84 | 222.94 | +109.10 | ±113.37 | +9.2 +18.1 +198.3 +128.8 +191.2 |
+| wr_p99_ms | 1146.72 | 223.14 | -923.59 | ±2590.21 | -8.4 +4.2 +46.1 -4.2 -4655.7 |
+| stopped_ms | 7953.78 | 6843.74 | -1110.04 | ±3216.64 | -61.1 -214.1 +937.8 -578.0 -5634.8 |
+| busy | 345.60 | 449.40 | +103.80 | ±118.19 | +24.0 -4.0 +207.0 +191.0 +101.0 |
+| declines | 31335.40 | 31072.20 | -263.20 | ±229.92 | -53.0 -100.0 -477.0 -406.0 -280.0 |
+| range_rejects | 602.60 | 760.00 | +157.40 | ±118.70 | +32.0 +96.0 +274.0 +215.0 +170.0 |
+| reserve_fails | 0.00 | 0.00 | +0.00 | ±0.00 | +0.0 +0.0 +0.0 +0.0 +0.0 |
+| max_active | 4.00 | 4.00 | +0.00 | ±0.00 | +0.0 +0.0 +0.0 +0.0 +0.0 |
+| trace_n | 217.40 | 219.40 | +2.00 | ±7.60 | -3.0 +8.0 -4.0 +0.0 +9.0 |
+| t50_s | 13.86 | 17.64 | +3.78 | ±2.95 | +1.0 +1.8 +6.7 +5.4 +4.1 |
+| t90_s | 25.16 | 30.37 | +5.22 | ±5.27 | +0.0 +2.0 +10.7 +7.2 +6.2 |
+| by35 | 209.60 | 203.80 | -5.80 | ±12.61 | -2.0 +10.0 -16.0 -11.0 -10.0 |
+| by55 | 213.20 | 215.60 | +2.40 | ±9.27 | -1.0 +11.0 -7.0 +0.0 +9.0 |
+| trace_hold_ms | 383.90 | 478.52 | +94.61 | ±92.19 | +19.6 +27.0 +185.6 +154.0 +86.9 |
+| pause_ms | 7.95 | 19.04 | +11.09 | ±3.29 | +7.7 +9.7 +14.8 +11.5 +11.7 |
+| commit_ms | 383.90 | 478.52 | +94.61 | ±92.19 | +19.6 +27.0 +185.6 +154.0 +86.9 |
+
+
+## C: u:K116 - u:F2
+
+### K116 - F2  n=5 seeds ['191', '192', '193', '194', '195']  (95% CI half-width, t=2.776)
+| metric | base | new | diff | CI | per-seed diffs |
+|---|---|---|---|---|---|
+| compactions_all | 218.80 | 167.80 | -51.00 | ±6.33 | -51.0 -49.0 -45.0 -59.0 -51.0 |
+| purged_mb_sum_all | 809.17 | 822.37 | +13.20 | ±6.63 | +17.3 +15.1 +17.7 +5.0 +10.9 |
+| write_mb_sum_all | 3938.39 | 3302.28 | -636.10 | ±149.17 | -636.3 -578.4 -535.7 -841.3 -588.8 |
+| read_amp | 1.08 | 1.07 | -0.01 | ±0.01 | -0.0 -0.0 -0.0 -0.0 -0.0 |
+| slot_util | 0.12 | 0.09 | -0.04 | ±0.03 | -0.0 -0.1 -0.0 -0.0 -0.0 |
+| hold_ms_mean | 223.87 | 194.39 | -29.48 | ±20.95 | -33.4 -55.7 -10.0 -23.6 -24.7 |
+| adm_p50_ms | 239.87 | 189.37 | -50.50 | ±32.83 | -82.6 -74.0 -21.0 -38.5 -36.4 |
+| admitted_lat_p99_ms | 700.67 | 431.17 | -269.50 | ±93.85 | -206.2 -331.4 -169.9 -318.0 -322.0 |
+| nonrr_p50_ms | 24.62 | 24.28 | -0.33 | ±2.03 | +2.5 -1.1 -1.5 -0.2 -1.3 |
+| nonrr_p99_ms | 127.11 | 93.25 | -33.86 | ±39.22 | -41.4 -85.9 -10.4 -12.6 -19.0 |
+| wr_p99_ms | 1333.79 | 196.29 | -1137.50 | ±2549.50 | -704.6 -117.4 -12.6 -75.5 -4777.3 |
+| stopped_ms | 8966.38 | 6603.34 | -2363.04 | ±3629.22 | -1274.3 -1742.9 -200.0 -1102.2 -7495.8 |
+| busy | 815.00 | 61.20 | -753.80 | ±132.02 | -879.0 -846.0 -630.0 -733.0 -681.0 |
+| declines | 31016.00 | 32219.60 | +1203.60 | ±189.09 | +1367.0 +1340.0 +1013.0 +1200.0 +1098.0 |
+| range_rejects | 451.20 | 52.40 | -398.80 | ±57.06 | -437.0 -445.0 -338.0 -408.0 -366.0 |
+| reserve_fails | 0.00 | 0.00 | +0.00 | ±0.00 | +0.0 +0.0 +0.0 +0.0 +0.0 |
+| max_active | 2.00 | 2.00 | +0.00 | ±0.00 | +0.0 +0.0 +0.0 +0.0 +0.0 |
+| trace_n | 218.80 | 167.80 | -51.00 | ±6.33 | -51.0 -49.0 -45.0 -59.0 -51.0 |
+| t50_s | 18.33 | 20.94 | +2.61 | ±2.83 | +3.4 -1.3 +4.8 +2.8 +3.3 |
+| t90_s | 31.54 | 37.57 | +6.04 | ±4.34 | +3.9 +1.4 +9.5 +6.0 +9.3 |
+| by35 | 204.60 | 139.00 | -65.60 | ±12.28 | -63.0 -53.0 -63.0 -80.0 -69.0 |
+| by55 | 215.80 | 165.40 | -50.40 | ±5.73 | -50.0 -51.0 -44.0 -57.0 -50.0 |
+| trace_hold_ms | 266.89 | 237.43 | -29.46 | ±23.05 | -37.0 -58.8 -15.3 -16.9 -19.2 |
+| pause_ms | 4.04 | 4.66 | +0.62 | ±1.45 | +0.1 -0.8 +1.5 +0.2 +2.1 |
+| commit_ms | 266.89 | 237.43 | -29.46 | ±23.05 | -37.0 -58.8 -15.3 -16.9 -19.2 |
+
+
+## C: u:K95 - u:F2
+
+### K95 - F2  n=5 seeds ['191', '192', '193', '194', '195']  (95% CI half-width, t=2.776)
+| metric | base | new | diff | CI | per-seed diffs |
+|---|---|---|---|---|---|
+| compactions_all | 218.80 | 170.20 | -48.60 | ±9.48 | -56.0 -53.0 -37.0 -52.0 -45.0 |
+| purged_mb_sum_all | 809.17 | 820.47 | +11.30 | ±12.24 | +7.0 +2.1 +26.3 +5.1 +16.0 |
+| write_mb_sum_all | 3938.39 | 3353.59 | -584.79 | ±230.36 | -791.3 -661.2 -322.4 -675.0 -474.0 |
+| read_amp | 1.08 | 1.07 | -0.01 | ±0.01 | -0.0 -0.0 -0.0 -0.0 +0.0 |
+| slot_util | 0.12 | 0.09 | -0.03 | ±0.06 | -0.1 -0.1 -0.0 -0.0 +0.0 |
+| hold_ms_mean | 223.87 | 201.18 | -22.70 | ±72.92 | -88.5 -49.6 -6.1 -37.5 +68.2 |
+| adm_p50_ms | 239.87 | 192.78 | -47.10 | ±73.76 | -124.2 -79.0 -10.0 -51.1 +28.8 |
+| admitted_lat_p99_ms | 700.67 | 482.47 | -218.20 | ±249.68 | -364.0 -243.7 -310.4 -306.4 +133.4 |
+| nonrr_p50_ms | 24.62 | 25.11 | +0.49 | ±1.89 | +0.3 -0.3 -0.7 -0.0 +3.1 |
+| nonrr_p99_ms | 127.11 | 103.62 | -23.49 | ±81.98 | -96.7 -70.9 -7.4 -16.7 +74.2 |
+| wr_p99_ms | 1333.79 | 208.04 | -1125.75 | ±2502.92 | -767.6 -92.3 +12.6 -92.3 -4689.2 |
+| stopped_ms | 8966.38 | 6704.08 | -2262.30 | ±2875.99 | -2502.9 -1374.5 +191.8 -1600.6 -6025.3 |
+| busy | 815.00 | 79.20 | -735.80 | ±156.71 | -901.0 -819.0 -603.0 -729.0 -627.0 |
+| declines | 31016.00 | 32189.60 | +1173.60 | ±218.71 | +1380.0 +1310.0 +990.0 +1185.0 +1003.0 |
+| range_rejects | 451.20 | 62.00 | -389.20 | ±57.79 | -423.0 -438.0 -350.0 -404.0 -331.0 |
+| reserve_fails | 0.00 | 0.00 | +0.00 | ±0.00 | +0.0 +0.0 +0.0 +0.0 +0.0 |
+| max_active | 2.00 | 2.00 | +0.00 | ±0.00 | +0.0 +0.0 +0.0 +0.0 +0.0 |
+| trace_n | 218.80 | 170.20 | -48.60 | ±9.48 | -56.0 -53.0 -37.0 -52.0 -45.0 |
+| t50_s | 18.33 | 20.14 | +1.81 | ±7.00 | -4.3 -2.4 +4.1 +1.7 +10.0 |
+| t90_s | 31.54 | 35.39 | +3.85 | ±9.80 | -3.3 -2.6 +5.8 +3.2 +16.2 |
+| by35 | 204.60 | 149.80 | -54.80 | ±24.63 | -39.0 -45.0 -44.0 -58.0 -88.0 |
+| by55 | 215.80 | 167.20 | -48.60 | ±7.68 | -53.0 -53.0 -38.0 -50.0 -49.0 |
+| trace_hold_ms | 266.89 | 248.26 | -18.64 | ±82.78 | -87.4 -46.0 -5.2 -43.2 +88.7 |
+| pause_ms | 4.04 | 3.93 | -0.11 | ±1.71 | -0.1 -0.8 +1.4 -2.0 +1.0 |
+| commit_ms | 266.89 | 248.26 | -18.64 | ±82.78 | -87.4 -46.0 -5.2 -43.2 +88.7 |
+
+
+## C: u:K116 - s2:Sk1
+
+### K116 - Sk1  n=5 seeds ['191', '192', '193', '194', '195']  (95% CI half-width, t=2.776)
+| metric | base | new | diff | CI | per-seed diffs |
+|---|---|---|---|---|---|
+| compactions_all | 216.60 | 167.80 | -48.80 | ±5.91 | -51.0 -44.0 -55.0 -50.0 -44.0 |
+| purged_mb_sum_all | 816.90 | 822.37 | +5.47 | ±10.70 | -0.9 +8.0 -1.5 +2.4 +19.3 |
+| write_mb_sum_all | 3961.53 | 3302.28 | -659.25 | ±175.68 | -652.4 -480.7 -761.1 -832.0 -570.0 |
+| read_amp | 1.08 | 1.07 | -0.01 | ±0.01 | -0.0 -0.0 -0.0 -0.0 -0.0 |
+| slot_util | 0.10 | 0.09 | -0.01 | ±0.02 | +0.0 -0.0 -0.0 -0.0 -0.0 |
+| hold_ms_mean | 162.17 | 194.39 | +32.22 | ±28.96 | +66.4 +32.2 +12.7 +8.7 +41.0 |
+| adm_p50_ms | 166.15 | 189.37 | +23.22 | ±23.98 | +45.7 +27.1 +4.2 +2.5 +36.6 |
+| admitted_lat_p99_ms | 499.99 | 431.17 | -68.82 | ±144.28 | +52.6 -66.9 +30.1 -228.9 -131.0 |
+| nonrr_p50_ms | 25.09 | 24.28 | -0.81 | ±2.54 | +1.1 -1.7 -3.7 -0.9 +1.2 |
+| nonrr_p99_ms | 126.38 | 93.25 | -33.13 | ±46.59 | +19.7 -50.4 -54.4 -71.8 -8.8 |
+| wr_p99_ms | 193.78 | 196.29 | +2.52 | ±24.03 | +25.2 -12.6 -16.8 -4.2 +21.0 |
+| stopped_ms | 6463.66 | 6603.34 | +139.68 | ±412.73 | +450.0 -214.2 -226.6 +309.8 +379.4 |
+| busy | 1322.80 | 61.20 | -1261.60 | ±104.12 | -1233.0 -1246.0 -1236.0 -1406.0 -1187.0 |
+| declines | 30695.80 | 32219.60 | +1523.80 | ±125.35 | +1480.0 +1503.0 +1540.0 +1684.0 +1412.0 |
+| range_rejects | 265.80 | 52.40 | -213.40 | ±33.04 | -196.0 -213.0 -249.0 -228.0 -181.0 |
+| reserve_fails | 0.00 | 0.00 | +0.00 | ±0.00 | +0.0 +0.0 +0.0 +0.0 +0.0 |
+| max_active | 1.00 | 2.00 | +1.00 | ±0.00 | +1.0 +1.0 +1.0 +1.0 +1.0 |
+| trace_n | 216.60 | 167.80 | -48.80 | ±5.91 | -51.0 -44.0 -55.0 -50.0 -44.0 |
+| t50_s | 22.35 | 20.94 | -1.41 | ±3.14 | +2.8 -2.5 -2.6 -3.7 -1.0 |
+| t90_s | 40.18 | 37.57 | -2.60 | ±3.78 | +0.2 -3.4 -4.3 -6.4 +0.8 |
+| by35 | 174.40 | 139.00 | -35.40 | ±14.52 | -51.0 -26.0 -32.0 -24.0 -44.0 |
+| by55 | 212.20 | 165.40 | -46.80 | ±6.77 | -51.0 -42.0 -54.0 -45.0 -42.0 |
+| trace_hold_ms | 175.79 | 237.43 | +61.64 | ±26.42 | +93.8 +65.1 +40.1 +44.5 +64.7 |
+| pause_ms | 0.00 | 4.66 | +4.66 | ±1.11 | +4.7 +3.3 +4.3 +5.5 +5.4 |
+| commit_ms | 175.79 | 237.43 | +61.64 | ±26.42 | +93.8 +65.1 +40.1 +44.5 +64.7 |
+
+
+## C: u:K95 - s2:Sk1
+
+### K95 - Sk1  n=5 seeds ['191', '192', '193', '194', '195']  (95% CI half-width, t=2.776)
+| metric | base | new | diff | CI | per-seed diffs |
+|---|---|---|---|---|---|
+| compactions_all | 216.60 | 170.20 | -46.40 | ±8.26 | -56.0 -48.0 -47.0 -43.0 -38.0 |
+| purged_mb_sum_all | 816.90 | 820.47 | +3.58 | ±16.92 | -11.2 -5.0 +7.1 +2.5 +24.5 |
+| write_mb_sum_all | 3961.53 | 3353.59 | -607.94 | ±166.61 | -807.4 -563.6 -547.8 -665.7 -455.2 |
+| read_amp | 1.08 | 1.07 | -0.01 | ±0.00 | -0.0 -0.0 -0.0 -0.0 -0.0 |
+| slot_util | 0.10 | 0.09 | -0.01 | ±0.05 | -0.0 -0.0 -0.0 -0.0 +0.1 |
+| hold_ms_mean | 162.17 | 201.18 | +39.00 | ±68.62 | +11.3 +38.3 +16.7 -5.2 +133.9 |
+| adm_p50_ms | 166.15 | 192.78 | +26.62 | ±54.36 | +4.1 +22.1 +15.2 -10.1 +101.9 |
+| admitted_lat_p99_ms | 499.99 | 482.47 | -17.52 | ±259.37 | -105.2 +20.8 -110.3 -217.3 +324.4 |
+| nonrr_p50_ms | 25.09 | 25.11 | +0.02 | ±4.05 | -1.0 -0.9 -3.0 -0.7 +5.6 |
+| nonrr_p99_ms | 126.38 | 103.62 | -22.76 | ±77.14 | -35.6 -35.3 -51.3 -75.9 +84.4 |
+| wr_p99_ms | 193.78 | 208.04 | +14.26 | ±70.69 | -37.7 +12.6 +8.4 -21.0 +109.1 |
+| stopped_ms | 6463.66 | 6704.08 | +240.42 | ±1214.16 | -778.6 +154.2 +165.2 -188.6 +1849.9 |
+| busy | 1322.80 | 79.20 | -1243.60 | ±122.99 | -1255.0 -1219.0 -1209.0 -1402.0 -1133.0 |
+| declines | 30695.80 | 32189.60 | +1493.80 | ±155.71 | +1493.0 +1473.0 +1517.0 +1669.0 +1317.0 |
+| range_rejects | 265.80 | 62.00 | -203.80 | ±53.76 | -182.0 -206.0 -261.0 -224.0 -146.0 |
+| reserve_fails | 0.00 | 0.00 | +0.00 | ±0.00 | +0.0 +0.0 +0.0 +0.0 +0.0 |
+| max_active | 1.00 | 2.00 | +1.00 | ±0.00 | +1.0 +1.0 +1.0 +1.0 +1.0 |
+| trace_n | 216.60 | 170.20 | -46.40 | ±8.26 | -56.0 -48.0 -47.0 -43.0 -38.0 |
+| t50_s | 22.35 | 20.14 | -2.21 | ±5.53 | -4.9 -3.7 -3.3 -4.8 +5.7 |
+| t90_s | 40.18 | 35.39 | -4.79 | ±8.75 | -7.0 -7.4 -8.0 -9.2 +7.7 |
+| by35 | 174.40 | 149.80 | -24.60 | ±28.91 | -27.0 -18.0 -13.0 -2.0 -63.0 |
+| by55 | 212.20 | 167.20 | -45.00 | ±7.75 | -54.0 -44.0 -48.0 -38.0 -41.0 |
+| trace_hold_ms | 175.79 | 248.26 | +72.47 | ±74.28 | +43.4 +77.8 +50.3 +18.2 +172.5 |
+| pause_ms | 0.00 | 3.93 | +3.93 | ±0.76 | +4.6 +3.3 +4.2 +3.2 +4.3 |
+| commit_ms | 175.79 | 248.26 | +72.47 | ±74.28 | +43.4 +77.8 +50.3 +18.2 +172.5 |
+
+
+## C: u:F2 - s2:Sk2s2
+
+### F2 - Sk2s2  n=5 seeds ['191', '192', '193', '194', '195']  (95% CI half-width, t=2.776)
+| metric | base | new | diff | CI | per-seed diffs |
+|---|---|---|---|---|---|
+| compactions_all | 219.20 | 218.80 | -0.40 | ±10.56 | +12.0 -6.0 -10.0 -1.0 +3.0 |
+| purged_mb_sum_all | 818.40 | 809.17 | -9.23 | ±11.52 | -6.8 -11.7 -23.6 -5.4 +1.4 |
+| write_mb_sum_all | 4005.49 | 3938.39 | -67.10 | ±187.16 | +100.4 -33.0 -291.0 -131.2 +19.2 |
+| read_amp | 1.07 | 1.08 | +0.01 | ±0.01 | +0.0 +0.0 +0.0 +0.0 +0.0 |
+| slot_util | 0.11 | 0.12 | +0.01 | ±0.04 | +0.0 +0.0 -0.0 +0.0 +0.0 |
+| hold_ms_mean | 202.46 | 223.87 | +21.42 | ±39.85 | +22.3 +50.8 -32.1 +25.2 +40.9 |
+| adm_p50_ms | 213.78 | 239.87 | +26.10 | ±45.66 | +45.0 +47.3 -39.2 +35.8 +41.7 |
+| admitted_lat_p99_ms | 659.33 | 700.67 | +41.34 | ±123.99 | -60.0 +111.8 -69.8 +79.1 +145.7 |
+| nonrr_p50_ms | 23.51 | 24.62 | +1.10 | ±1.05 | +0.9 +1.2 +0.0 +1.0 +2.4 |
+| nonrr_p99_ms | 115.38 | 127.11 | +11.73 | ±49.80 | +37.8 +44.4 -54.8 +4.7 +26.6 |
+| wr_p99_ms | 677.80 | 1333.79 | +655.99 | ±2959.11 | +218.1 -1291.8 -83.9 -360.7 +4798.3 |
+| stopped_ms | 7836.24 | 8966.38 | +1130.14 | ±4869.97 | +264.1 -1930.5 -1067.1 +460.1 +7924.1 |
+| busy | 781.40 | 815.00 | +33.60 | ±114.88 | +42.0 +115.0 -108.0 +4.0 +115.0 |
+| declines | 31073.00 | 31016.00 | -57.00 | ±190.33 | -82.0 -189.0 +182.0 -10.0 -186.0 |
+| range_rejects | 427.40 | 451.20 | +23.80 | ±71.10 | +28.0 +80.0 -64.0 +7.0 +68.0 |
+| reserve_fails | 0.00 | 0.00 | +0.00 | ±0.00 | +0.0 +0.0 +0.0 +0.0 +0.0 |
+| max_active | 2.00 | 2.00 | +0.00 | ±0.00 | +0.0 +0.0 +0.0 +0.0 +0.0 |
+| trace_n | 219.20 | 218.80 | -0.40 | ±10.56 | +12.0 -6.0 -10.0 -1.0 +3.0 |
+| t50_s | 17.84 | 18.33 | +0.49 | ±3.06 | +1.0 +3.6 -2.8 -0.9 +1.6 |
+| t90_s | 30.46 | 31.54 | +1.08 | ±4.15 | +2.7 +4.4 -4.2 +0.1 +2.4 |
+| by35 | 209.40 | 204.60 | -4.80 | ±7.42 | -2.0 -15.0 -5.0 +0.0 -2.0 |
+| by55 | 216.80 | 215.80 | -1.00 | ±9.45 | +9.0 -5.0 -11.0 -1.0 +3.0 |
+| trace_hold_ms | 249.05 | 266.89 | +17.84 | ±39.80 | +13.6 +58.5 -27.7 +9.6 +35.2 |
+| pause_ms | 3.22 | 4.04 | +0.82 | ±1.17 | +1.1 -0.1 -0.1 +2.1 +1.0 |
+| commit_ms | 249.05 | 266.89 | +17.84 | ±39.80 | +13.6 +58.5 -27.7 +9.6 +35.2 |
+
+
+<!-- APPENDIX-END -->
+
+---
+
+## Addendum: log entries added after Appendix A was generated (2026-12-13 evening to 2026-12-14)
+Appendix A/B/C above were generated before the five extra seeds (chain36, seeds 196-200) finished, so per-run metrics and paired tables for chain36 are not in Appendix B/C; the extra-seed analysis (10 pairs) is in the entries below. Entries are in time order.
 
 ## 2026-12-14 04:35 — PRs on the private repo (laceydelucia/RangeReduce only): #2 (rr-cost-benefit -> master) merged (49934dd); #1 (rr-single-slot -> master) NOT merged: conflicts
 PR #1 conflicts with master after #2 in 10 files, including core code: CMakeLists.txt, RESULTS.md, arena_wrapped_db_iter.cc/.h, db_impl.h, db_impl_compaction_flush_range.cc, db_iter.cc/.h, version_set.cc, src/run_workload.cc (both branches changed the RangeReduce code from the same base 4e19184). A correct resolution means a semantic merge plus rebuild and re-running the gates, not a text merge; not done, to avoid an unverified merge. Also in progress: chain36 (extra seeds), chain37 (B + lock change test).

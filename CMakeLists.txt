@@ -31,6 +31,11 @@ add_custom_target(tectonic-cli ALL
 )
 endif()
 
+# Override to keep a second build from overwriting bin/working_version.
+if(NOT RR_BIN_DIR)
+  set(RR_BIN_DIR ${CMAKE_CURRENT_SOURCE_DIR}/bin)
+endif()
+
 set(SOURCES
     src/aux_time.cc 
     src/buffer.cc
@@ -39,6 +44,7 @@ set(SOURCES
     src/utils.cc
     src/run_workload.cc
     src/working_version.cc
+    src/range_heat_tracker.cc
 )
 
 # Admission code is called from the iterator and DB code, so it is part of rocksdb.
@@ -70,6 +76,11 @@ target_compile_options(working_version PRIVATE -O2)
 if(RR_TIMER)
     target_compile_definitions(working_version PRIVATE TIMER PROFILE)
 endif()
+
+# Enables the per-query CSV instrumentation in src/run_workload.cc (C3);
+# without it that code (and the ticker-based byte counts it depends on)
+# never compiles in.
+target_compile_definitions(working_version PRIVATE TIMER)
 
 target_link_libraries(working_version PRIVATE
     rocksdb

@@ -342,6 +342,21 @@ void DBImpl::GetRangeReduceTableForLevel(RRCtx* ctx, int level, ColumnFamilyData
 
   if (file_meta != nullptr) {
     epoch_number = file_meta->epoch_number;
+  } else if (epoch_number == kUnknownEpochNumber) {
+    // No boundary file preceded this one at this level for the current
+    // query (e.g. every overlapping file at this level was fully inside the
+    // range -- kCompleteOverlap -- so there was no old file_meta to inherit
+    // an epoch from), so smallest_epoch_number_for_rr was never seeded and
+    // is still its default 0 == kUnknownEpochNumber. Leaving it there makes
+    // VersionEdit::EncodeTo reject this file (it requires a known epoch
+    // number for every new file), which previously surfaced much later as
+    // an unrelated-looking "Unable to encode VersionEdit" crash in
+    // TakecareOfLeftoverPart. Allocate a fresh one, same as flush/compaction
+    // do for ordinary new output files.
+    epoch_number = cfd->NewEpochNumber();
+    if (level == ctx->range_query_last_level_) {
+      ctx->smallest_epoch_number_for_rr = epoch_number;
+    }
   }
 
   FileMetaData* meta = new FileMetaData();
@@ -400,6 +415,24 @@ void DBImpl::GetRangeReduceTableForLevel(RRCtx* ctx, int level, ColumnFamilyData
                  static_cast<unsigned long long>(file_number), level);
 }
 
+// Background work is stopped (error or shutdown): no queued request will ever run, so abandon them. Otherwise
+// flush_outstanding never reaches 0 and the query thread waits forever in WaitForRRPartialFlushes.
+void DBImpl::AbandonRRPartialFlushRequests() {
+  mutex_.AssertHeld();
+  while (!range_reduce_flush_queue_.empty()) {
+    RangeReduceFlushRequest req = range_reduce_flush_queue_.front();
+    range_reduce_flush_queue_.pop_front();
+    for (const auto& iter : req.cfd_to_max_mem_id_to_persist) {
+      iter.first->UnrefAndTryDelete();
+    }
+    if (req.ctx != nullptr) {
+      req.ctx->range_reduce_seen_error_.store(true, std::memory_order_relaxed);  // the compaction is discarded
+      req.ctx->flush_outstanding--;
+    }
+  }
+  range_queries_complete_cv_.SignalAll();
+}
+
 Status DBImpl::BackgroundPartialFlush(bool* made_progress,
                                       JobContext* job_context,
                                       LogBuffer* log_buffer,
@@ -420,6 +453,7 @@ Status DBImpl::BackgroundPartialFlush(bool* made_progress,
   }
 
   if (!status.ok()) {
+    AbandonRRPartialFlushRequests();
     return status;
   }
 
@@ -449,8 +483,12 @@ Status DBImpl::BackgroundPartialFlush(bool* made_progress,
     struct Fin {
       RRCtx* c;
       bool keep = false;
+      const uint64_t bytes_read_before = IOSTATS(bytes_read);
       ~Fin() {
-        if (c != nullptr && !keep) c->flush_outstanding--;
+        if (c != nullptr) {
+          c->rr_partial_flush_bytes_.fetch_add(IOSTATS(bytes_read) - bytes_read_before, std::memory_order_relaxed);
+          if (!keep) c->flush_outstanding--;
+        }
       }
     } fin{ctx};
 
@@ -546,7 +584,10 @@ Status DBImpl::BackgroundPartialFlush(bool* made_progress,
                                           parsed_key.type);
         }
         if (file_iter->Valid()) {
-          file_iter->Seek(ctx->rr_read_options_.range_end_key);
+          // Seek() takes an internal key, not a user key.
+file_iter->Seek(InternalKey(ctx->rr_read_options_.range_end_key,
+                                    kMaxSequenceNumber, kValueTypeForSeek)
+                            .Encode());
           while (file_iter->Valid() &&
                  cfd->user_comparator()->CompareWithoutTimestamp(
                      ExtractUserKey(file_iter->key()),
@@ -556,8 +597,10 @@ Status DBImpl::BackgroundPartialFlush(bool* made_progress,
           if (file_iter->Valid()) {
             for (; file_iter->Valid(); file_iter->Next()) {
               ParsedInternalKey parsed_key;
-              assert(
-                  ParseInternalKey(file_iter->key(), &parsed_key, true).ok());
+              const Status parse_s =
+                  ParseInternalKey(file_iter->key(), &parsed_key, true);
+              assert(parse_s.ok());
+              (void)parse_s;
               const Slice& key = file_iter->key();
               const Slice& value = file_iter->value();
               tmp_memtable->Add(key, value);
@@ -573,7 +616,10 @@ Status DBImpl::BackgroundPartialFlush(bool* made_progress,
             "Processing kHeadOverlap overlap for Level %d OldFileNo: %" PRIu64
             " New FileNo: #%" PRIu64 "\n",
             level, file_meta->fd.GetNumber(), new_file_meta->fd.GetNumber());
-        file_iter->Seek(ctx->rr_read_options_.range_end_key);
+        // Seek() takes an internal key, not a user key.
+file_iter->Seek(InternalKey(ctx->rr_read_options_.range_end_key,
+                                    kMaxSequenceNumber, kValueTypeForSeek)
+                            .Encode());
         while (file_iter->Valid() &&
                cfd->internal_comparator()
                        .user_comparator()
@@ -743,6 +789,10 @@ void DBImpl::WaitForRRPartialFlushes(RRCtx* ctx) {
       if (ctx->flush_outstanding.load() <= 0) {
         return;
       }
+      if (shutting_down_.load(std::memory_order_acquire) && bg_partial_flush_scheduled_ == 0) {
+        AbandonRRPartialFlushRequests();  // SchedulePartialFileFlush no longer schedules during shutdown
+        return;
+      }
       if (!reported && immutable_db_options_.clock->NowMicros() - t0 > 3000000) {
         reported = true;
         fprintf(stderr,
@@ -858,6 +908,57 @@ void DBImpl::CommitRRStateImpl(ColumnFamilyData* cfd_, RRCommitState& st) {
   const auto tp_ms = [](TpClock::time_point a, TpClock::time_point b) {
     return std::chrono::duration<double, std::milli>(b - a).count();
   };
+  // Fail-safe guard: the counting scan (CanPerformRangeQueryCompaction, st.counted) and the deletion-marking path
+  // (AddPartialFileFlushRequest, st.only_deletes, driven by the merging iterator's own read traversal) are two independent
+  // subsystems with no synchronization guaranteeing they agree on which files a query touches (see DESIGN_NOTES.md,
+  // "overlapping ranges" finding). If a file the counting scan counted within the chosen interval was never marked for
+  // deletion, the output could overlap that surviving file: discard it instead of installing it. Done before any builder
+  // is finalized and before taking mutex_; setting st.error sends it through the usual discard path below.
+  if (!st.error.load(std::memory_order_relaxed)) {
+    bool guard_mismatch = false;
+    uint64_t mismatched_file = 0;
+    int mismatched_level = -1;
+    std::set<std::pair<int, uint64_t>> deleted;
+    for (const auto& d : st.only_deletes->GetDeletedFiles()) {
+      deleted.insert({d.first, d.second});
+    }
+    for (int level = st.start_level; level <= st.end_level && !guard_mismatch; ++level) {
+      auto counted_it = st.counted.find(level);
+      if (counted_it == st.counted.end()) {
+        continue;
+      }
+      for (uint64_t file_number : counted_it->second) {
+        if (deleted.find({level, file_number}) == deleted.end()) {
+          guard_mismatch = true;
+          mismatched_file = file_number;
+          mismatched_level = level;
+          break;
+        }
+      }
+    }
+    if (guard_mismatch) {
+      uint64_t discarded_bytes = 0;
+      uint64_t discarded_files = 0;
+      for (const auto& pair : st.outputs) {
+        auto queue_copy = pair.second;
+        while (!queue_copy.empty()) {
+          discarded_bytes += queue_copy.front()->builder_->FileSize();
+          ++discarded_files;
+          queue_copy.pop();
+        }
+      }
+      ROCKS_LOG_ERROR(
+          immutable_db_options_.info_log,
+          "RangeReduce guard: FileNo. #%" PRIu64 " at Level %d was counted "
+          "as overlapping the query range but was never marked for "
+          "deletion. Discarding this query's output (%" PRIu64
+          " bytes across %" PRIu64 " file(s)) instead of installing it.",
+          mismatched_file, mismatched_level, discarded_bytes, discarded_files);
+      RecordTick(stats_, RANGEREDUCE_GUARD_ABORTS, 1);
+      RecordTick(stats_, RANGEREDUCE_GUARD_DISCARDED_BYTES, discarded_bytes);
+      st.error.store(true, std::memory_order_relaxed);
+    }
+  }
   JobContext job_context(next_job_id_.fetch_add(1), true);
   if (st.error.load(std::memory_order_relaxed)) {
     // FindObsoleteFiles needs mutex_, which TryCleaningUpRangeReduce also
@@ -1083,6 +1184,7 @@ void DBImpl::CommitRRStateImpl(ColumnFamilyData* cfd_, RRCommitState& st) {
       ROCKS_LOG_ERROR(immutable_db_options_.info_log,
                       "Failed to install RangeReduce output: %s",
                       ss.ToString().c_str());
+      RecordTick(stats_, RANGEREDUCE_GUARD_ABORTS, 1);
       discard();
       return;
     }
@@ -1127,6 +1229,10 @@ void DBImpl::TakecareOfLeftoverPart(RRCtx* ctx, ColumnFamilyData* cfd_) {
   ctx->only_deletes_ = new VersionEdit();
   st.marked = std::move(ctx->rr_marked_files_);
   ctx->rr_marked_files_.clear();
+  st.counted = std::move(ctx->rr_counted_files_);
+  ctx->rr_counted_files_.clear();
+  st.start_level = ctx->decision_cell_.GetStartLevel();
+  st.end_level = ctx->decision_cell_.GetEndLevel();
   st.read_options = ctx->rr_read_options_;
   st.error.store(ctx->range_reduce_seen_error_.load(std::memory_order_relaxed), std::memory_order_relaxed);
   st.premarked_left = std::move(ctx->premarked);
@@ -1164,6 +1270,10 @@ uint64_t DBImpl::DetachRRCommitState(RRCtx* ctx, RRCommitState* st) {
   ctx->only_deletes_ = new VersionEdit();
   st->marked = std::move(ctx->rr_marked_files_);
   ctx->rr_marked_files_.clear();
+  st->counted = std::move(ctx->rr_counted_files_);
+  ctx->rr_counted_files_.clear();
+  st->start_level = ctx->decision_cell_.GetStartLevel();
+  st->end_level = ctx->decision_cell_.GetEndLevel();
   st->read_options = ctx->rr_read_options_;
   st->error.store(ctx->range_reduce_seen_error_.exchange(false, std::memory_order_relaxed), std::memory_order_relaxed);
   st->pending_output = std::move(ctx->rr_pending_output_);
