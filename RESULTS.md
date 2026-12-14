@@ -1328,3 +1328,6 @@ Gates passed on bin-m: admission_test, noop (first-arrival and cost-benefit iden
 
 ## 2026-12-14 09:05 — chain37 released to run in parallel with the merge fix (Lacey's decision)
 Released by writing logs/z/failed (marker text says it is not the real merge result). chain37 gates (untimed) and its 10 timed runs (Bp1 vs Bp1u, seeds 191-195) now overlap the merge-fix agent's builds and tests, so chain37 timings carry extra CPU/disk noise from that work; treat its results as such and note it when reporting. chain38 still waits for logs/x/done. The merge must be rerun on the fixed build; its final result will overwrite logs/z/failed or done.
+
+## 2026-12-14 09:10 — merge-fix agent stopped so chain37/38 run undisturbed (Lacey: focus on chain37-38)
+The agent working on the merged-tree delete-test failure was stopped; its builds/tests killed; uncommitted partial edits remain in the rr-merge worktree (not reviewed, not tested, do not trust). The merge fix resumes after chain38 finishes. PR #1 remains unmerged, nothing pushed.
