@@ -322,6 +322,29 @@ int runWorkload(std::unique_ptr<DBEnv> &env) {
 #endif // TIMER
       break;
     }
+#ifdef PROFILE
+      // [EpochMarker] 'M' line in workload.txt (added by add_epoch_markers.py):
+      // dump the tree state and statistics at an epoch boundary, in the same
+      // format the plotting notebooks parse ("One Epoch done ... N operation").
+      // Not an operation: ith_op is not advanced.
+    case 'M': {
+      (*buffer) << "=====================" << std::endl;
+      (*buffer) << "One Epoch done ... " << ith_op << " operation" << std::endl;
+      LogTreeState(db, buffer);
+      LogRocksDBStatistics(db, options, buffer);
+#ifdef TIMER
+      (*buffer) << "Inserts Execution Time: " << inserts_exec_time << std::endl;
+      (*buffer) << "Updates Execution Time: " << updates_exec_time << std::endl;
+      (*buffer) << "PointQuery Execution Time: " << pq_exec_time << std::endl;
+      (*buffer) << "PointDelete Execution Time: " << pdelete_exec_time
+                << std::endl;
+      (*buffer) << "RangeQuery Execution Time: " << rq_exec_time << std::endl;
+      (*buffer) << "RangeDelete Execution Time: " << rdelete_exec_time
+                << std::endl;
+#endif // TIMER
+      continue;
+    }
+#endif // PROFILE
     default:
       (*buffer) << "ERROR: Case match NOT found !!" << std::endl;
       break;
