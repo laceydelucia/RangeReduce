@@ -1634,6 +1634,8 @@ struct ReadOptions {
 
   // Used to check if the range query compaction is enabled
   bool enable_range_query_compaction = false;
+  // RangeReduce: the compaction slot (DBImpl::RRCtx*) this iterator works for; set when the slot is taken.
+  void* rr_ctx = nullptr;
 
   // number of entries overlap from lower to upper level
   float upper_threshold = 0;  // default: [inf]

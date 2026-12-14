@@ -9,6 +9,7 @@
 //   --threads N       reader threads [4]
 //   --writers N       writer threads [0]
 //   --write-rate R    total puts/s over all writers [1000]
+//   --burst-on S --burst-off S  writers run only during the first S seconds of every (on+off) cycle, from the start of the run [off: always on]
 //   --query-rate R    total queries/s over all readers [200]
 //   --duration S      seconds of measured run [10]
 //   --seed X          seed for arrivals, keys and ranges [1]
@@ -123,6 +124,7 @@ struct Opts {
   int check_counts = 1;
   int load_random = 0, settle = 0;
   double warmup = 0, zipf = 0.9, hot_frac = 0.1, hot_prob = 0.9, delete_frac = 0;
+  double burst_on = 0, burst_off = 0;  // write bursts (repeated dirtying)
 };
 
 // Index in [0, n) under --dist.
@@ -159,7 +161,7 @@ static std::vector<char *> ParseOwn(int argc, char **argv, Opts *o) {
                                  "duration", "seed", "db", "load", "keys",
                                  "value-size", "scan-min", "scan-max", "rr", "out",
                                  "blocking", "dist", "write-dist", "zipf", "hot-frac", "hot-prob",
-                                 "delete-frac", "trace", "warmup", "load-random", "settle", "qlog", "check-counts"};
+                                 "delete-frac", "trace", "warmup", "load-random", "settle", "qlog", "check-counts", "burst-on", "burst-off"};
     bool own = std::find_if(std::begin(mine), std::end(mine), [&](const char *m) {
                  return name == m; }) != std::end(mine);
     if (!own) { rest.push_back(argv[i]); continue; }
@@ -191,6 +193,8 @@ static std::vector<char *> ParseOwn(int argc, char **argv, Opts *o) {
     else if (name == "trace") o->trace = val;
     else if (name == "check-counts") o->check_counts = atoi(val.c_str());
     else if (name == "warmup") o->warmup = atof(val.c_str());
+    else if (name == "burst-on") o->burst_on = atof(val.c_str());
+    else if (name == "burst-off") o->burst_off = atof(val.c_str());
     else if (name == "load-random") o->load_random = atoi(val.c_str());
     else if (name == "settle") o->settle = atoi(val.c_str());
     else if (name == "qlog") o->qlog = val;
@@ -248,6 +252,7 @@ int main(int argc, char **argv) {
     std::cerr << "bad --dist " << o.dist << std::endl; return 1;
   }
   static_cast<DBImpl *>(db)->rr_slot_blocking_ = o.blocking;
+  static_cast<DBImpl *>(db)->rr_nslots_ = std::max(1, std::min(DBImpl::kRRMaxSlots, range_reduce::AdmissionConfig::Global().rr_slots));
   if (o.load > 0) {
     std::mt19937_64 g(o.seed);
     // Random order: i -> (i * P + off) mod n is a permutation when gcd(P, n) = 1.
@@ -473,9 +478,19 @@ int main(int argc, char **argv) {
       const long long start = t0_ns;
       const double period = 1e9 / per_writer_rate;  // fixed rate, open loop
       std::string val(o.value_size, 'w');
+      const double cyc_ns = (o.burst_on + o.burst_off) * 1e9;
       for (uint64_t n = 1;; n++) {
         uint64_t sched_ns = (uint64_t)(n * period);
         if (sched_ns >= dur_ns) break;
+        if (o.burst_on > 0 && o.burst_off > 0) {
+          // Write bursts: inside the off part of a cycle skip ahead to the start of the next cycle (open-loop schedule kept).
+          const double ph = std::fmod((double)sched_ns, cyc_ns);
+          if (ph >= o.burst_on * 1e9) {
+            const double next_ns = (std::floor((double)sched_ns / cyc_ns) + 1) * cyc_ns;
+            n = (uint64_t)(next_ns / period);  // the for increment moves to the first slot at or after the cycle start
+            continue;
+          }
+        }
         long long due = start + sched_ns;
         SleepUntil(due);
         long ki = Pick(o, rng, o.keys, o.wdist.empty() ? o.dist : o.wdist);
@@ -522,7 +537,7 @@ int main(int argc, char **argv) {
         db->GetIntProperty("rocksdb.num-immutable-mem-table", &imm);
         db->GetIntProperty("rocksdb.num-files-at-level0", &l0);
         fprintf(f, "%.3f,%.3f,%d,%d,%d,%d,%d\n", (a - ds) / 1e9, wait_ms, (int)stopped, (int)imm, (int)l0,
-                (int)dimpl->rr_slot_.load(), paused);
+                dimpl->RRSlotsBusy(), paused);
       }
       fclose(f);
     });
@@ -612,7 +627,7 @@ int main(int argc, char **argv) {
   if (cm) rep << " first_mismatch=\"" << first_mm << "\"";
   rep << "\n";
   auto *impl = static_cast<DBImpl *>(db);
-  rep << "counters attempts=" << impl->rr_attempts_ << " busy=" << impl->rr_busy_rejects_
+  rep << "counters attempts=" << impl->rr_attempts_ << " range_rejects=" << impl->rr_range_rejects_ << " busy=" << impl->rr_busy_rejects_
       << " declines=" << impl->rr_declines_ << " compactions=" << impl->rr_compactions_
       << " max_active=" << impl->rr_max_active_ << "\n";
   {

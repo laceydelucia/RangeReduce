@@ -499,12 +499,13 @@ class DBImpl : public DB {
   Status BackgroundPartialFlush(bool* made_progress, JobContext* job_context,
                                 LogBuffer* log_buffer, FlushReason* reason,
                                 Env::Priority thread_pri);
-  void ForegroundPartialFlush(ColumnFamilyData* cfd, FileMetaData* file_meta,
+  struct RRCtx;  // per-compaction state of one RangeReduce slot (defined below)
+  void ForegroundPartialFlush(RRCtx* ctx, ColumnFamilyData* cfd, FileMetaData* file_meta,
                               int level);
   struct RRCommitState;
   void TryCleaningUpRangeReduce(ColumnFamilyData* cfd, JobContext *job_context, RRCommitState& st);
   void SchedulePartialFileFlush();
-  void WaitForRRPartialFlushes();
+  void WaitForRRPartialFlushes(RRCtx* ctx);  // until every partial flush requested by ctx has finished
   static void UnschedulePartialFlushCallback(void* arg);
   Status FlushPartialFile(ColumnFamilyData* cfd,
                           const MutableCFOptions& mutable_cf_options,
@@ -517,7 +518,7 @@ class DBImpl : public DB {
                           LogBuffer* log_buffer, Env::Priority thread_pri,
                           std::shared_ptr<MemTable> memtable, int level,
                           FileMetaData* meta_data);
-  void AddPartialFileFlushRequest(RQueryFileOverlap overlap_type,
+  void AddPartialFileFlushRequest(RRCtx* ctx, RQueryFileOverlap overlap_type,
                                   FileMetaData* file_meta = nullptr,
                                   int level = -1);
 
@@ -531,12 +532,12 @@ class DBImpl : public DB {
 
   std::string GetLevelsState() override;
   std::tuple<unsigned long long, std::string> GetTreeState() override;
-  void GetRangeReduceTableForLevel(int level, ColumnFamilyData* cfd,
+  void GetRangeReduceTableForLevel(RRCtx* ctx, int level, ColumnFamilyData* cfd,
                                    FileMetaData* file_meta);
-  Status GetRangeReduceOutputs(int level, ColumnFamilyData* cfd,
+  Status GetRangeReduceOutputs(RRCtx* ctx, int level, ColumnFamilyData* cfd,
                                std::shared_ptr<RangeReduceOutputs>& rroutput,
                                FileMetaData* file_meta = nullptr);
-  void TakecareOfLeftoverPart(ColumnFamilyData* cfd_);
+  void TakecareOfLeftoverPart(RRCtx* ctx, ColumnFamilyData* cfd_);
 
   // Version B (--rr_early_release): everything one RangeReduce compaction needs to commit, moved out of the shared
   // members so the next compaction can start while this one commits.
@@ -552,12 +553,11 @@ class DBImpl : public DB {
   };
   void CommitRRState(ColumnFamilyData* cfd_, RRCommitState& st);  // the commit; touches only st and DB-wide structures
   // Slot holder, after the partial flushes are done: moves the shared per-compaction state into st and returns its commit ticket.
-  uint64_t DetachRRCommitState(RRCommitState* st);  // also registers st->read_options' query range as in flight until RRFinishCommitTurn
-  void RRCapturePendingOutputs();                               // slot holder, at acquire (early release only)
+  uint64_t DetachRRCommitState(RRCtx* ctx, RRCommitState* st);  // also registers st->read_options' query range as in flight until RRFinishCommitTurn
+  void RRCapturePendingOutputs(RRCtx* ctx);                               // slot holder, at acquire (early release only)
   void RRDropPendingOutputs(std::unique_ptr<std::list<uint64_t>::iterator>& p);
   void RRWaitCommitTurn(uint64_t ticket);
   void RRFinishCommitTurn();
-  std::unique_ptr<std::list<uint64_t>::iterator> rr_pending_output_;  // holder only
   std::mutex rr_commit_mu_;
   std::condition_variable rr_commit_cv_;
   uint64_t rr_commit_next_ = 0, rr_commit_serving_ = 0;
@@ -569,95 +569,120 @@ class DBImpl : public DB {
   std::mutex rr_diag_mu_;
   std::vector<RRDiagActive> rr_diag_active_;
   uint64_t rr_diag_next_id_ = 0;
-  uint64_t rr_diag_cur_id_ = 0;  // slot holder only
   uint64_t RRDiagBegin(const std::string& s, const std::string& e);
   void RRDiagEnd(uint64_t id);
   void RRDiagCand(const char* outcome, const std::string& s, const std::string& e, uint64_t l0, uint64_t imm, const std::string& levels = std::string());
   int RRDiagPaused() { return bg_work_paused_; }  // caller holds mutex_
 
-  std::unordered_map<int, std::queue<std::shared_ptr<RangeReduceOutputs>>>
-      range_reduce_outputs_;
-  uint64_t smallest_epoch_number_for_rr = 0;
-  VersionEdit* only_deletes_ = new VersionEdit();
-  std::atomic<bool> rq_done{false};
-
   int unscheduled_partial_flushes_ = 0;
   int bg_partial_flush_scheduled_ = 0;
   int bg_partial_flush_running_ = 0;
-  bool added_last_table = false;
-  bool was_decision_true = false;
-  DecisionCell decision_cell_;
   // Conditional variable to coordinate the completion of range queries flush
-  InstrumentedMutex range_queries_complete_mutex_;  // TODO: (Shubham) Why this
-                                                    // lock is even required???
+  InstrumentedMutex range_queries_complete_mutex_;
   InstrumentedCondVar range_queries_complete_cv_;
-  std::mutex range_reduce_outputs_mutex_;
 
-  // Options (incl. query range) of the slot holder. Only the holder writes
-  // it; other threads' iterators must never overwrite it mid-compaction.
-  ReadOptions rr_read_options_;
-  int range_query_last_level_ = 0;
-  std::atomic<bool> range_reduce_seen_error_ = false;
-  // Input files marked being_compacted by this query (slot holder only);
-  // unmarked if the query's compaction is discarded.
-  std::vector<FileMetaData*> rr_marked_files_;
-
-  // Single slot for query-driven compaction. The holder owns all RangeReduce
-  // state above, from Refresh() until the end of Reset().
-  std::atomic<bool> rr_slot_{false};
+  // Everything one RangeReduce compaction (one slot) owns, from slot acquire until its commit is done. With --rr_slots N there
+  // are N of these; iterators and partial-flush requests find theirs through ReadOptions::rr_ctx / RangeReduceFlushRequest::ctx.
+  struct RRCtx {
+    int id = 0;
+    std::atomic<bool> busy{false};
+    std::unordered_map<int, std::queue<std::shared_ptr<RangeReduceOutputs>>> range_reduce_outputs_;
+    uint64_t smallest_epoch_number_for_rr = 0;
+    VersionEdit* only_deletes_ = new VersionEdit();
+    std::atomic<bool> rq_done{false};
+    bool added_last_table = false;
+    bool was_decision_true = false;
+    DecisionCell decision_cell_;
+    std::mutex range_reduce_outputs_mutex_;
+    // Options (incl. query range) of this compaction.
+    ReadOptions rr_read_options_;
+    int range_query_last_level_ = 0;
+    std::atomic<bool> range_reduce_seen_error_{false};
+    // Input files marked being_compacted by this query; unmarked if its compaction is discarded.
+    std::vector<FileMetaData*> rr_marked_files_;
+    std::unique_ptr<std::list<uint64_t>::iterator> rr_pending_output_;
+    uint64_t rr_diag_cur_id_ = 0;
+    std::atomic<int> flush_outstanding{0};  // partial-flush requests of this compaction not yet finished
+    std::string ext_lo, ext_hi;             // key extent reserved at acquire (query range + files it may mark)
+    std::chrono::steady_clock::time_point rr_hold_start_;
+    uint64_t rr_last_write_bytes_ = 0;  // bytes installed (E4 trace)
+    // per installed compaction: input files removed from the tree and the entries written out. in - out = obsolete data purged.
+    uint64_t rr_last_in_bytes_ = 0, rr_last_in_entries_ = 0;
+    uint64_t rr_last_in_unknown_ = 0;  // inputs whose num_entries was not loaded
+    uint64_t rr_last_out_entries_ = 0;
+    // split of the commit (ms): output Finish(), Flush+Sync+Close, input properties reads, LogAndApply, install
+    double rr_tp_finish_ms_ = 0, rr_tp_sync_ms_ = 0, rr_tp_props_ms_ = 0, rr_tp_manifest_ms_ = 0, rr_tp_install_ms_ = 0;
+  };
+  static constexpr int kRRMaxSlots = 8;
+  RRCtx rr_ctxs_[kRRMaxSlots];
+  int rr_nslots_ = 1;  // --rr_slots
   // Pressure sampler for workload-aware admission (null in other modes).
   std::unique_ptr<range_reduce::PressureSampler> rr_sampler_;
   bool rr_slot_blocking_ = false;  // true: wait for the slot (serialized mode)
   std::mutex rr_slot_mutex_;
   std::condition_variable rr_slot_cv_;
   // Gate counters (monotonic) and the peak number of concurrent holders.
-  std::atomic<uint64_t> rr_attempts_{0}, rr_busy_rejects_{0}, rr_declines_{0},
+  std::atomic<uint64_t> rr_attempts_{0}, rr_busy_rejects_{0}, rr_range_rejects_{0}, rr_declines_{0},
       rr_compactions_{0};
   std::atomic<int> rr_active_{0}, rr_max_active_{0};
   // B5: slot hold time (acquire to release) and policy rejects by reason
   // (index = range_reduce::RejectReason).
   std::atomic<uint64_t> rr_holds_{0}, rr_hold_ns_total_{0}, rr_hold_ns_max_{0};
   std::atomic<uint64_t> rr_reject_reason_[16] = {};
-  std::chrono::steady_clock::time_point rr_hold_start_;  // holder only
-  uint64_t rr_last_write_bytes_ = 0;  // holder only: bytes installed (E4 trace)
-  // holder only, per installed compaction: input files removed from the tree
-  // and the entries written out. in - out = obsolete data purged.
-  uint64_t rr_last_in_bytes_ = 0, rr_last_in_entries_ = 0;
-  uint64_t rr_last_in_unknown_ = 0;  // inputs whose num_entries was not loaded
-  uint64_t rr_last_out_entries_ = 0;
-  // holder only: split of TakecareOfLeftoverPart (ms): output Finish() (index/filter blocks), Flush+Sync+Close, input
-  // properties reads, LogAndApply (manifest), InstallSuperVersion + score update
-  double rr_tp_finish_ms_ = 0, rr_tp_sync_ms_ = 0, rr_tp_props_ms_ = 0, rr_tp_manifest_ms_ = 0, rr_tp_install_ms_ = 0;
-  bool TryAcquireRRSlot() {
-    bool ok = !rr_slot_.load(std::memory_order_relaxed) &&
-              !rr_slot_.exchange(true, std::memory_order_acquire);
-    if (ok) {
-      rr_hold_start_ = std::chrono::steady_clock::now();
-      rr_last_write_bytes_ = 0;
-      rr_last_in_bytes_ = rr_last_in_entries_ = rr_last_in_unknown_ = 0;
-      rr_last_out_entries_ = 0;
-      int a = rr_active_.fetch_add(1) + 1;
-      int m = rr_max_active_.load();
-      while (a > m && !rr_max_active_.compare_exchange_weak(m, a)) {
+  // Takes a free slot and reserves the key extent [lo, hi] for it, atomically. Returns nullptr when every slot is busy (or, in
+  // serialized mode, never: it waits) and sets *conflict when a free slot existed but the extent overlaps a running compaction.
+  RRCtx* TryAcquireRRSlot(const std::string& lo, const std::string& hi, bool* conflict) {
+    std::lock_guard<std::mutex> l(rr_slot_mutex_);
+    RRCtx* free_ctx = nullptr;
+    for (int i = 0; i < rr_nslots_; i++) {
+      RRCtx& c = rr_ctxs_[i];
+      if (!c.busy.load(std::memory_order_relaxed)) {
+        if (!free_ctx) free_ctx = &c;
+      } else if (!(c.ext_lo > hi || lo > c.ext_hi)) {
+        if (conflict) *conflict = true;
+        return nullptr;
       }
     }
-    return ok;
+    if (!free_ctx) return nullptr;
+    free_ctx->busy.store(true, std::memory_order_release);
+    free_ctx->ext_lo = lo;
+    free_ctx->ext_hi = hi;
+    free_ctx->id = static_cast<int>(free_ctx - rr_ctxs_);
+    free_ctx->rr_hold_start_ = std::chrono::steady_clock::now();
+    free_ctx->rr_last_write_bytes_ = 0;
+    free_ctx->rr_last_in_bytes_ = free_ctx->rr_last_in_entries_ = free_ctx->rr_last_in_unknown_ = 0;
+    free_ctx->rr_last_out_entries_ = 0;
+    int a = rr_active_.fetch_add(1) + 1;
+    int m = rr_max_active_.load();
+    while (a > m && !rr_max_active_.compare_exchange_weak(m, a)) {
+    }
+    return free_ctx;
   }
-  bool AcquireRRSlot() {
+  RRCtx* AcquireRRSlot(const std::string& lo, const std::string& hi, bool* range_conflict = nullptr) {
     rr_attempts_++;
+    bool conflict = false;
     if (!rr_slot_blocking_) {
-      bool ok = TryAcquireRRSlot();
-      if (!ok) rr_busy_rejects_++;
-      return ok;
+      RRCtx* c = TryAcquireRRSlot(lo, hi, &conflict);
+      if (!c) {
+        if (conflict) rr_range_rejects_++; else rr_busy_rejects_++;
+      }
+      if (range_conflict) *range_conflict = conflict;
+      return c;
     }
     std::unique_lock<std::mutex> l(rr_slot_mutex_);
-    rr_slot_cv_.wait(l, [this] { return TryAcquireRRSlot(); });
-    return true;
+    RRCtx* c = nullptr;
+    rr_slot_cv_.wait(l, [&] {
+      l.unlock();
+      c = TryAcquireRRSlot(lo, hi, nullptr);
+      l.lock();
+      return c != nullptr;
+    });
+    return c;
   }
-  void ReleaseRRSlot() {
+  void ReleaseRRSlot(RRCtx* c) {
     const uint64_t held = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now() - rr_hold_start_)
+            std::chrono::steady_clock::now() - c->rr_hold_start_)
             .count());
     rr_holds_++;
     rr_hold_ns_total_ += held;
@@ -667,9 +692,21 @@ class DBImpl : public DB {
     rr_active_--;
     {
       std::lock_guard<std::mutex> l(rr_slot_mutex_);
-      rr_slot_.store(false, std::memory_order_release);
+      c->busy.store(false, std::memory_order_release);
+      c->ext_lo.clear();
+      c->ext_hi.clear();
     }
-    rr_slot_cv_.notify_one();
+    rr_slot_cv_.notify_all();
+  }
+  bool RRAllSlotsBusy() const {
+    for (int i = 0; i < rr_nslots_; i++)
+      if (!rr_ctxs_[i].busy.load(std::memory_order_relaxed)) return false;
+    return true;
+  }
+  int RRSlotsBusy() const {
+    int n = 0;
+    for (int i = 0; i < rr_nslots_; i++) n += rr_ctxs_[i].busy.load(std::memory_order_relaxed) ? 1 : 0;
+    return n;
   }
 
   virtual SequenceNumber GetLatestSequenceNumber() const override;
@@ -2337,6 +2374,7 @@ class DBImpl : public DB {
     RQueryFileOverlap overlap_type;
     FileMetaData* meta_data = nullptr;
     int level = -1;
+    RRCtx* ctx = nullptr;  // the compaction that asked for this partial flush
   };
 
   void GenerateFlushRequest(const autovector<ColumnFamilyData*>& cfds,

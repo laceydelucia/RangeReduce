@@ -39,7 +39,7 @@ class ArenaWrappedDBIter : public Iterator {
   ~ArenaWrappedDBIter() override {
     if (holds_rr_slot_) {  // destroyed mid-query: do not leak the slot
       ResumeBackgroundWork();
-      db_impl_->ReleaseRRSlot();
+      db_impl_->ReleaseRRSlot(rr_ctx_);
     }
     if (db_iter_ != nullptr) {
       db_iter_->~DBIter();
@@ -163,7 +163,10 @@ class ArenaWrappedDBIter : public Iterator {
   ColumnFamilyData* cfd_ = nullptr;
   DBImpl* db_impl_ = nullptr;
   ReadOptions read_options_;
-  bool holds_rr_slot_ = false;  // this iterator owns DBImpl::rr_slot_
+  bool holds_rr_slot_ = false;  // this iterator owns the slot rr_ctx_
+  DBImpl::RRCtx* rr_ctx_ = nullptr;  // the slot's per-compaction state (valid while holds_rr_slot_)
+  std::string ext_lo_, ext_hi_;      // key extent this query would reserve (query range + overlapping files of the decision levels)
+  void ComputeRRExtent(const Version* v);
   std::shared_ptr<AsyncTail> pending_tail_;  // version A: cell of the tail handed to a worker
   DecisionCell local_cell_;     // selector result, before the slot is held
   int local_last_level_ = 0;

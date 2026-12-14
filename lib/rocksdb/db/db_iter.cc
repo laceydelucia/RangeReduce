@@ -130,23 +130,32 @@ bool DBIter::ParseKey(ParsedInternalKey* ikey) {
   }
 }
 
+// The compaction slot this iterator works for (null when range-query compaction is off).
+static inline DBImpl::RRCtx* RRCtxOf(const ReadOptions& ro) {
+  return ro.enable_range_query_compaction ? static_cast<DBImpl::RRCtx*>(ro.rr_ctx) : nullptr;
+}
+
 // range_end_key is inside the merged range, but the scan stops on it, so it is
 // written when the iterator arrives there, from Seek() or from Next().
 void DBIter::CarryEndKeyToRangeReduceOutput() {
   if (db_impl_ == nullptr) {
     return;  // Seek() runs on read-only DBs too
   }
+  DBImpl::RRCtx* rr = RRCtxOf(read_options_mutable_);
+  if (rr == nullptr) {
+    return;
+  }
   // Only an entry exactly at the end key is written here. Asking for an output
   // without writing to it can leave an empty file, which fails the install.
-  if (!db_impl_->range_reduce_seen_error_.load(std::memory_order_relaxed) &&
-      read_options_mutable_.enable_range_query_compaction && Valid() &&
+  if (!rr->range_reduce_seen_error_.load(std::memory_order_relaxed) &&
+      Valid() &&
       user_comparator_.CompareWithoutTimestamp(
           key(), Slice(read_options_mutable_.range_end_key)) == 0 &&
-      key().level_ >= db_impl_->decision_cell_.GetStartLevel() &&
-      key().level_ <= db_impl_->decision_cell_.GetEndLevel()) {
+      key().level_ >= rr->decision_cell_.GetStartLevel() &&
+      key().level_ <= rr->decision_cell_.GetEndLevel()) {
     std::shared_ptr<RangeReduceOutputs> rroutput;
     Status s = db_impl_->GetRangeReduceOutputs(
-        db_impl_->range_query_last_level_, cfd_, rroutput);
+        rr, rr->range_query_last_level_, cfd_, rroutput);
     if (s.ok()) {
       // Parse outside assert(): it is compiled out under NDEBUG.
       ParsedInternalKey parsed_key;
@@ -169,7 +178,11 @@ bool DBIter::KeyMayExistBelowRangeReduceOutput(const Slice& user_key) const {
   }
   const VersionStorageInfo* vsi = version_->storage_info();
   const Comparator* ucmp = user_comparator_.user_comparator();
-  for (int l = db_impl_->decision_cell_.GetEndLevel() + 1;
+  DBImpl::RRCtx* rr = RRCtxOf(read_options_mutable_);
+  if (rr == nullptr) {
+    return true;
+  }
+  for (int l = rr->decision_cell_.GetEndLevel() + 1;
        l < vsi->num_levels(); l++) {
     const std::vector<FileMetaData*>& files = vsi->LevelFiles(l);
     auto it = std::lower_bound(
@@ -187,13 +200,13 @@ bool DBIter::KeyMayExistBelowRangeReduceOutput(const Slice& user_key) const {
 }
 
 void DBIter::CarryTombstoneToRangeReduceOutput() {
-  if (db_impl_ == nullptr || timestamp_size_ > 0 ||
-      !read_options_mutable_.enable_range_query_compaction ||
-      db_impl_->range_reduce_seen_error_.load(std::memory_order_relaxed)) {
+  DBImpl::RRCtx* rr = db_impl_ == nullptr ? nullptr : RRCtxOf(read_options_mutable_);
+  if (rr == nullptr || timestamp_size_ > 0 ||
+      rr->range_reduce_seen_error_.load(std::memory_order_relaxed)) {
     return;
   }
-  if (ikey_.level < db_impl_->decision_cell_.GetStartLevel() ||
-      ikey_.level > db_impl_->decision_cell_.GetEndLevel()) {
+  if (ikey_.level < rr->decision_cell_.GetStartLevel() ||
+      ikey_.level > rr->decision_cell_.GetEndLevel()) {
     return;  // not in an input file: it stays where it is
   }
   // The scan covers [range_start_key, range_end_key]; keys outside it in the
@@ -208,11 +221,11 @@ void DBIter::CarryTombstoneToRangeReduceOutput() {
     return;  // nothing older below to hide: drop it, as compaction would
   }
   if (!iter_.PrepareValue()) {
-    db_impl_->range_reduce_seen_error_.store(true, std::memory_order_relaxed);
+    rr->range_reduce_seen_error_.store(true, std::memory_order_relaxed);
     return;
   }
   std::shared_ptr<RangeReduceOutputs> rroutput;
-  Status s = db_impl_->GetRangeReduceOutputs(db_impl_->range_query_last_level_,
+  Status s = db_impl_->GetRangeReduceOutputs(rr, rr->range_query_last_level_,
                                              cfd_, rroutput);
   if (s.ok()) {
     rroutput->builder_->Add(iter_.key(), iter_.value());
@@ -225,15 +238,16 @@ void DBIter::Next() {
   assert(valid_);
   assert(status_.ok());
 
-  if (!db_impl_->range_reduce_seen_error_.load(std::memory_order_relaxed) &&
-      read_options_mutable_.enable_range_query_compaction && Valid() &&
+  DBImpl::RRCtx* rr = RRCtxOf(read_options_mutable_);
+  if (rr != nullptr && !rr->range_reduce_seen_error_.load(std::memory_order_relaxed) &&
+      Valid() &&
       user_comparator_.CompareWithoutTimestamp(
           key(), Slice(read_options_mutable_.range_end_key)) < 0 &&
-      key().level_ >= db_impl_->decision_cell_.GetStartLevel() &&
-      key().level_ <= db_impl_->decision_cell_.GetEndLevel()) {
+      key().level_ >= rr->decision_cell_.GetStartLevel() &&
+      key().level_ <= rr->decision_cell_.GetEndLevel()) {
     std::shared_ptr<RangeReduceOutputs> rroutput;
     Status s = db_impl_->GetRangeReduceOutputs(
-        db_impl_->range_query_last_level_, cfd_, rroutput);
+        rr, rr->range_query_last_level_, cfd_, rroutput);
     if (s.ok()) {
       std::shared_ptr<TableBuilder> tmp_memtable = rroutput->builder_;
       ParsedInternalKey parsed_key;

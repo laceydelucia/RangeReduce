@@ -51,6 +51,7 @@ std::tuple<unsigned long long, std::string> DBImpl::GetTreeState() {
       static_cast_with_check<ColumnFamilyHandleImpl>(DefaultColumnFamily());
   ColumnFamilyData* cfd = cfh->cfd();
   auto storage_info = cfd->current()->storage_info();
+  const ReadOptions rr_read_options_;  // default options: this debug dump belongs to no compaction
 
   std::stringstream all_level_details;
   all_level_details.str("");
@@ -127,8 +128,9 @@ long long DBImpl::GetRoughOverlappingEntries(const std::string given_start_key,
                                              const ReadOptions* caller_ro) {
   using TypedHandle = TableCache::TypedHandle;
   // The decision now runs before the slot is taken, so it must not read the
-  // slot holder's rr_read_options_ (rewritten while the holder runs).
-  const ReadOptions& rro = caller_ro ? *caller_ro : rr_read_options_;
+  // slot holder's ctx->rr_read_options_ (rewritten while the holder runs).
+  static const ReadOptions kDefaultReadOptions;
+  const ReadOptions& rro = caller_ro ? *caller_ro : kDefaultReadOptions;
   long long overlapping_count = 0;
 
   Status s;
@@ -248,38 +250,39 @@ void DBImpl::SchedulePendingPartialRangeFlush(
     assert(cfd);
     cfd->Ref();
     ++unscheduled_partial_flushes_;
+    if (flush_req.ctx != nullptr) flush_req.ctx->flush_outstanding++;
     range_reduce_flush_queue_.push_back(flush_req);
   }
 }
 
 Status DBImpl::GetRangeReduceOutputs(
-    int level, ColumnFamilyData* cfd,
+    RRCtx* ctx, int level, ColumnFamilyData* cfd,
     std::shared_ptr<RangeReduceOutputs>& rroutput, FileMetaData* file_meta) {
-  std::lock_guard<std::mutex> lock(range_reduce_outputs_mutex_);
+  std::lock_guard<std::mutex> lock(ctx->range_reduce_outputs_mutex_);
   uint64_t max_size =
       MaxFileSizeForLevel((*cfd->GetLatestMutableCFOptions()), level,
                           cfd->ioptions()->compaction_style);
-  if (range_reduce_outputs_.find(level) != range_reduce_outputs_.end() &&
-      !range_reduce_outputs_[level].empty()) {
-    assert(range_reduce_outputs_[level].back() &&
-           range_reduce_outputs_[level].back()->builder_);
-    if (range_reduce_outputs_[level].back()->builder_->FileSize() > max_size) {
-      range_reduce_outputs_[level].back()->finished.store(
+  if (ctx->range_reduce_outputs_.find(level) != ctx->range_reduce_outputs_.end() &&
+      !ctx->range_reduce_outputs_[level].empty()) {
+    assert(ctx->range_reduce_outputs_[level].back() &&
+           ctx->range_reduce_outputs_[level].back()->builder_);
+    if (ctx->range_reduce_outputs_[level].back()->builder_->FileSize() > max_size) {
+      ctx->range_reduce_outputs_[level].back()->finished.store(
           true, std::memory_order_relaxed);
-      GetRangeReduceTableForLevel(level, cfd, file_meta);
+      GetRangeReduceTableForLevel(ctx, level, cfd, file_meta);
     }
   } else {
-    GetRangeReduceTableForLevel(level, cfd, file_meta);
+    GetRangeReduceTableForLevel(ctx, level, cfd, file_meta);
   }
-  if (!range_reduce_seen_error_.load(std::memory_order_relaxed)) {
-    assert(!range_reduce_outputs_[level].empty());
-    rroutput = range_reduce_outputs_[level].back();
+  if (!ctx->range_reduce_seen_error_.load(std::memory_order_relaxed)) {
+    assert(!ctx->range_reduce_outputs_[level].empty());
+    rroutput = ctx->range_reduce_outputs_[level].back();
     return Status::OK();
   }
   return Status::Corruption();
 }
 
-void DBImpl::GetRangeReduceTableForLevel(int level, ColumnFamilyData* cfd,
+void DBImpl::GetRangeReduceTableForLevel(RRCtx* ctx, int level, ColumnFamilyData* cfd,
                                          FileMetaData* file_meta) {
   uint64_t max_size =
       MaxFileSizeForLevel((*cfd->GetLatestMutableCFOptions()), level,
@@ -305,7 +308,7 @@ void DBImpl::GetRangeReduceTableForLevel(int level, ColumnFamilyData* cfd,
   s = io_s;
 
   if (!s.ok()) {
-    range_reduce_seen_error_.store(true, std::memory_order_relaxed);
+    ctx->range_reduce_seen_error_.store(true, std::memory_order_relaxed);
     ROCKS_LOG_ERROR(
         immutable_db_options_.info_log, "Failed to create table file #%llu: %s",
         static_cast<unsigned long long>(file_number), s.ToString().c_str());
@@ -330,11 +333,11 @@ void DBImpl::GetRangeReduceTableForLevel(int level, ColumnFamilyData* cfd,
   uint64_t min_oldest_ancester_time =
       std::min(std::numeric_limits<uint64_t>::max(), oldest_ancester_time);
 
-  if (level == range_query_last_level_ && file_meta != nullptr) {
-    smallest_epoch_number_for_rr = file_meta->epoch_number;
+  if (level == ctx->range_query_last_level_ && file_meta != nullptr) {
+    ctx->smallest_epoch_number_for_rr = file_meta->epoch_number;
   }
 
-  uint64_t epoch_number = smallest_epoch_number_for_rr;
+  uint64_t epoch_number = ctx->smallest_epoch_number_for_rr;
 
   if (file_meta != nullptr) {
     epoch_number = file_meta->epoch_number;
@@ -358,7 +361,7 @@ void DBImpl::GetRangeReduceTableForLevel(int level, ColumnFamilyData* cfd,
   s = GetSstInternalUniqueId(db_id_, db_session_id_, meta->fd.GetNumber(),
                              &meta->unique_id);
   if (!s.ok()) {
-    range_reduce_seen_error_.store(true, std::memory_order_relaxed);
+    ctx->range_reduce_seen_error_.store(true, std::memory_order_relaxed);
     ROCKS_LOG_ERROR(immutable_db_options_.info_log,
                     "[%s] File #%" PRIu64 " failed to generate unique id: %s.",
                     cfd->GetName().c_str(), meta->fd.GetNumber(),
@@ -388,7 +391,7 @@ void DBImpl::GetRangeReduceTableForLevel(int level, ColumnFamilyData* cfd,
 
   piggyback_table = std::shared_ptr<TableBuilder>(
       NewTableBuilder(tboptions, writable_file_writer.get()));
-  range_reduce_outputs_[level].push(std::make_shared<RangeReduceOutputs>(
+  ctx->range_reduce_outputs_[level].push(std::make_shared<RangeReduceOutputs>(
       cfd, writable_file_writer, piggyback_table, meta, file_meta));
 
   ROCKS_LOG_INFO(immutable_db_options_.info_log,
@@ -421,6 +424,18 @@ Status DBImpl::BackgroundPartialFlush(bool* made_progress,
 
   std::vector<SuperVersionContext>& superversion_contexts =
       job_context->superversion_contexts;
+  // Head-overlap requests whose compaction's scan has not finished are put back after the loop (other compactions' requests behind
+  // them are still processed). Restored on every exit path.
+  struct Deferred {
+    DBImpl* db;
+    std::vector<RangeReduceFlushRequest> reqs;
+    ~Deferred() {
+      for (auto& r : reqs) {
+        db->range_reduce_flush_queue_.push_back(r);
+        db->unscheduled_partial_flushes_++;
+      }
+    }
+  } deferred{this, {}};
   while (!range_reduce_flush_queue_.empty()) {
     RR_CRASH_POINT("rr_bg_flush_between_files");
     RangeReduceFlushRequest flush_req = range_reduce_flush_queue_.front();
@@ -428,8 +443,17 @@ Status DBImpl::BackgroundPartialFlush(bool* made_progress,
     RQueryFileOverlap overlap_type = flush_req.overlap_type;
     FileMetaData* file_meta = flush_req.meta_data;
     int level = flush_req.level;
+    RRCtx* ctx = flush_req.ctx;
+    // This request counts as outstanding for its compaction until it is finished or discarded here.
+    struct Fin {
+      RRCtx* c;
+      bool keep = false;
+      ~Fin() {
+        if (c != nullptr && !keep) c->flush_outstanding--;
+      }
+    } fin{ctx};
 
-    if (range_reduce_seen_error_.load(std::memory_order_relaxed)) {
+    if (ctx->range_reduce_seen_error_.load(std::memory_order_relaxed)) {
       for (const auto& iter : flush_req.cfd_to_max_mem_id_to_persist) {
         iter.first->UnrefAndTryDelete();
       }
@@ -437,11 +461,11 @@ Status DBImpl::BackgroundPartialFlush(bool* made_progress,
     }
 
     if (overlap_type == RQueryFileOverlap::kHeadOverlap &&
-        level == range_query_last_level_ &&
-        !rq_done.load(std::memory_order_relaxed)) {
-      range_reduce_flush_queue_.push_back(flush_req);
-      unscheduled_partial_flushes_++;
-      break;
+        level == ctx->range_query_last_level_ &&
+        !ctx->rq_done.load(std::memory_order_relaxed)) {
+      fin.keep = true;  // still outstanding
+      deferred.reqs.push_back(flush_req);
+      continue;
     }
 
     ROCKS_LOG_INFO(immutable_db_options_.info_log,
@@ -459,7 +483,7 @@ Status DBImpl::BackgroundPartialFlush(bool* made_progress,
       // if just_delete is true add this file to the edits Delete and done!
       // handle non-range-qualifying entries of this file
       std::shared_ptr<RangeReduceOutputs> rroutput;
-      status = GetRangeReduceOutputs(level, cfd, rroutput, file_meta);
+      status = GetRangeReduceOutputs(ctx, level, cfd, rroutput, file_meta);
 
       if (!status.ok()) {
         ROCKS_LOG_ERROR(immutable_db_options_.info_log,
@@ -483,7 +507,7 @@ Status DBImpl::BackgroundPartialFlush(bool* made_progress,
 
       Arena arena;
       auto file_iter = cfd->table_cache()->NewIterator(
-          rr_read_options_, file_options_, cfd->internal_comparator(), *file_meta,
+          ctx->rr_read_options_, file_options_, cfd->internal_comparator(), *file_meta,
           /*range_del_agg=*/nullptr,
           cfd->GetLatestMutableCFOptions()->prefix_extractor, nullptr,
           cfd->internal_stats()->GetFileReadHist(0),
@@ -506,7 +530,7 @@ Status DBImpl::BackgroundPartialFlush(bool* made_progress,
                cfd->internal_comparator()
                        .user_comparator()
                        ->CompareWithoutTimestamp(
-                           rr_read_options_.range_start_key,
+                           ctx->rr_read_options_.range_start_key,
                            ExtractUserKey(file_iter->key())) > 0;
              file_iter->Next()) {
           ParsedInternalKey parsed_key;
@@ -521,11 +545,11 @@ Status DBImpl::BackgroundPartialFlush(bool* made_progress,
                                           parsed_key.type);
         }
         if (file_iter->Valid()) {
-          file_iter->Seek(rr_read_options_.range_end_key);
+          file_iter->Seek(ctx->rr_read_options_.range_end_key);
           while (file_iter->Valid() &&
                  cfd->user_comparator()->CompareWithoutTimestamp(
                      ExtractUserKey(file_iter->key()),
-                     rr_read_options_.range_end_key) <= 0) {
+                     ctx->rr_read_options_.range_end_key) <= 0) {
             file_iter->Next();
           }
           if (file_iter->Valid()) {
@@ -548,19 +572,19 @@ Status DBImpl::BackgroundPartialFlush(bool* made_progress,
             "Processing kHeadOverlap overlap for Level %d OldFileNo: %" PRIu64
             " New FileNo: #%" PRIu64 "\n",
             level, file_meta->fd.GetNumber(), new_file_meta->fd.GetNumber());
-        file_iter->Seek(rr_read_options_.range_end_key);
+        file_iter->Seek(ctx->rr_read_options_.range_end_key);
         while (file_iter->Valid() &&
                cfd->internal_comparator()
                        .user_comparator()
                        ->CompareWithoutTimestamp(
-                           rr_read_options_.range_end_key,
+                           ctx->rr_read_options_.range_end_key,
                            ExtractUserKey(file_iter->key())) >= 0) {
           file_iter->Next();
         }
         for (; file_iter->Valid(); file_iter->Next()) {
           if (tmp_memtable->FileSize() >= max_size) {
             std::shared_ptr<RangeReduceOutputs> new_rroutput;
-            status = GetRangeReduceOutputs(level, cfd, new_rroutput);
+            status = GetRangeReduceOutputs(ctx, level, cfd, new_rroutput);
 
             if (!status.ok()) {
               ROCKS_LOG_ERROR(
@@ -597,7 +621,7 @@ Status DBImpl::BackgroundPartialFlush(bool* made_progress,
                cfd->internal_comparator()
                        .user_comparator()
                        ->CompareWithoutTimestamp(
-                           rr_read_options_.range_start_key,
+                           ctx->rr_read_options_.range_start_key,
                            ExtractUserKey(file_iter->key())) > 0;
              file_iter->Next()) {
           ParsedInternalKey parsed_key;
@@ -617,7 +641,7 @@ Status DBImpl::BackgroundPartialFlush(bool* made_progress,
         ROCKS_LOG_ERROR(immutable_db_options_.info_log,
                         "RangeReduce partial flush failed to read: %s",
                         file_iter->status().ToString().c_str());
-        range_reduce_seen_error_.store(true, std::memory_order_relaxed);
+        ctx->range_reduce_seen_error_.store(true, std::memory_order_relaxed);
       }
       ROCKS_LOG_INFO(immutable_db_options_.info_log,
                      "Completed processing for Level %d OldFileNo: #%" PRIu64
@@ -708,21 +732,21 @@ void DBImpl::BGWorkPartialFlush(void* args) {
 // with every flush thread idle). Now: the counters are read under mutex_, the wait holds the cv's own mutex and times out
 // after 5 ms, so a lost signal costs at most 5 ms. If it is still waiting after 3 s with flushes queued but none scheduled, it
 // logs the counters once and schedules them itself.
-void DBImpl::WaitForRRPartialFlushes() {
+void DBImpl::WaitForRRPartialFlushes(RRCtx* ctx) {
   const uint64_t t0 = immutable_db_options_.clock->NowMicros();
   bool reported = false;
   for (;;) {
     {
       InstrumentedMutexLock l(&mutex_);
-      if (bg_partial_flush_scheduled_ <= 0 && unscheduled_partial_flushes_ <= 0 &&
-          bg_partial_flush_running_ <= 0) {
+      // Only this compaction's requests count: another compaction's (possibly still waiting for its scan to end) must not delay it.
+      if (ctx->flush_outstanding.load() <= 0) {
         return;
       }
       if (!reported && immutable_db_options_.clock->NowMicros() - t0 > 3000000) {
         reported = true;
         fprintf(stderr,
-                "[rr] partial-flush wait stuck for 3 s: scheduled=%d unscheduled=%d running=%d queue=%zu\n",
-                bg_partial_flush_scheduled_, unscheduled_partial_flushes_,
+                "[rr] partial-flush wait stuck for 3 s: slot=%d outstanding=%d scheduled=%d unscheduled=%d running=%d queue=%zu\n",
+                ctx->id, ctx->flush_outstanding.load(), bg_partial_flush_scheduled_, unscheduled_partial_flushes_,
                 bg_partial_flush_running_, range_reduce_flush_queue_.size());
         if (unscheduled_partial_flushes_ > 0) SchedulePartialFileFlush();
       }
@@ -1092,50 +1116,50 @@ void DBImpl::CommitRRState(ColumnFamilyData* cfd_, RRCommitState& st) {
 }
 
 // Version A / synchronous path: the shared members are moved into a local state, committed, and the trace counters
-// copied back, with range_reduce_outputs_mutex_ held throughout as before.
-void DBImpl::TakecareOfLeftoverPart(ColumnFamilyData* cfd_) {
-  std::lock_guard<std::mutex> lock(range_reduce_outputs_mutex_);
+// copied back, with ctx->range_reduce_outputs_mutex_ held throughout as before.
+void DBImpl::TakecareOfLeftoverPart(RRCtx* ctx, ColumnFamilyData* cfd_) {
+  std::lock_guard<std::mutex> lock(ctx->range_reduce_outputs_mutex_);
   RRCommitState st;
-  st.outputs = std::move(range_reduce_outputs_);
-  range_reduce_outputs_.clear();
-  st.only_deletes.reset(only_deletes_);
-  only_deletes_ = new VersionEdit();
-  st.marked = std::move(rr_marked_files_);
-  rr_marked_files_.clear();
-  st.read_options = rr_read_options_;
-  st.error.store(range_reduce_seen_error_.load(std::memory_order_relaxed), std::memory_order_relaxed);
-  st.last_write_bytes = rr_last_write_bytes_;
-  st.last_in_bytes = rr_last_in_bytes_;
-  st.last_in_entries = rr_last_in_entries_;
-  st.last_in_unknown = rr_last_in_unknown_;
-  st.last_out_entries = rr_last_out_entries_;
+  st.outputs = std::move(ctx->range_reduce_outputs_);
+  ctx->range_reduce_outputs_.clear();
+  st.only_deletes.reset(ctx->only_deletes_);
+  ctx->only_deletes_ = new VersionEdit();
+  st.marked = std::move(ctx->rr_marked_files_);
+  ctx->rr_marked_files_.clear();
+  st.read_options = ctx->rr_read_options_;
+  st.error.store(ctx->range_reduce_seen_error_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  st.last_write_bytes = ctx->rr_last_write_bytes_;
+  st.last_in_bytes = ctx->rr_last_in_bytes_;
+  st.last_in_entries = ctx->rr_last_in_entries_;
+  st.last_in_unknown = ctx->rr_last_in_unknown_;
+  st.last_out_entries = ctx->rr_last_out_entries_;
   CommitRRState(cfd_, st);
-  rr_tp_finish_ms_ = st.tp_finish_ms;
-  rr_tp_sync_ms_ = st.tp_sync_ms;
-  rr_tp_props_ms_ = st.tp_props_ms;
-  rr_tp_manifest_ms_ = st.tp_manifest_ms;
-  rr_tp_install_ms_ = st.tp_install_ms;
-  rr_last_write_bytes_ = st.last_write_bytes;
-  rr_last_in_bytes_ = st.last_in_bytes;
-  rr_last_in_entries_ = st.last_in_entries;
-  rr_last_in_unknown_ = st.last_in_unknown;
-  rr_last_out_entries_ = st.last_out_entries;
-  range_reduce_seen_error_.store(st.error.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  ctx->rr_tp_finish_ms_ = st.tp_finish_ms;
+  ctx->rr_tp_sync_ms_ = st.tp_sync_ms;
+  ctx->rr_tp_props_ms_ = st.tp_props_ms;
+  ctx->rr_tp_manifest_ms_ = st.tp_manifest_ms;
+  ctx->rr_tp_install_ms_ = st.tp_install_ms;
+  ctx->rr_last_write_bytes_ = st.last_write_bytes;
+  ctx->rr_last_in_bytes_ = st.last_in_bytes;
+  ctx->rr_last_in_entries_ = st.last_in_entries;
+  ctx->rr_last_in_unknown_ = st.last_in_unknown;
+  ctx->rr_last_out_entries_ = st.last_out_entries;
+  ctx->range_reduce_seen_error_.store(st.error.load(std::memory_order_relaxed), std::memory_order_relaxed);
 }
 
 // Version B: called by the slot holder once the partial flushes are done. Moves the per-compaction state out of the
 // shared members (leaving them fresh for the next compaction) and returns this compaction's commit ticket.
-uint64_t DBImpl::DetachRRCommitState(RRCommitState* st) {
-  std::lock_guard<std::mutex> lock(range_reduce_outputs_mutex_);
-  st->outputs = std::move(range_reduce_outputs_);
-  range_reduce_outputs_.clear();
-  st->only_deletes.reset(only_deletes_);
-  only_deletes_ = new VersionEdit();
-  st->marked = std::move(rr_marked_files_);
-  rr_marked_files_.clear();
-  st->read_options = rr_read_options_;
-  st->error.store(range_reduce_seen_error_.exchange(false, std::memory_order_relaxed), std::memory_order_relaxed);
-  st->pending_output = std::move(rr_pending_output_);
+uint64_t DBImpl::DetachRRCommitState(RRCtx* ctx, RRCommitState* st) {
+  std::lock_guard<std::mutex> lock(ctx->range_reduce_outputs_mutex_);
+  st->outputs = std::move(ctx->range_reduce_outputs_);
+  ctx->range_reduce_outputs_.clear();
+  st->only_deletes.reset(ctx->only_deletes_);
+  ctx->only_deletes_ = new VersionEdit();
+  st->marked = std::move(ctx->rr_marked_files_);
+  ctx->rr_marked_files_.clear();
+  st->read_options = ctx->rr_read_options_;
+  st->error.store(ctx->range_reduce_seen_error_.exchange(false, std::memory_order_relaxed), std::memory_order_relaxed);
+  st->pending_output = std::move(ctx->rr_pending_output_);
   std::lock_guard<std::mutex> l2(rr_commit_mu_);
   ROCKS_LOG_INFO(immutable_db_options_.info_log,
                  "[rr-b] detach ticket=%" PRIu64 " commits_in_flight=%" PRIu64, rr_commit_next_,
@@ -1165,9 +1189,9 @@ uint64_t DBImpl::DetachRRCommitState(RRCommitState* st) {
   return rr_commit_next_++;
 }
 
-void DBImpl::RRCapturePendingOutputs() {
+void DBImpl::RRCapturePendingOutputs(RRCtx* ctx) {
   InstrumentedMutexLock l(&mutex_);
-  rr_pending_output_.reset(new std::list<uint64_t>::iterator(CaptureCurrentFileNumberInPendingOutputs()));
+  ctx->rr_pending_output_.reset(new std::list<uint64_t>::iterator(CaptureCurrentFileNumberInPendingOutputs()));
 }
 
 void DBImpl::RRDropPendingOutputs(std::unique_ptr<std::list<uint64_t>::iterator>& p) {
@@ -1245,7 +1269,7 @@ void DBImpl::RRFinishCommitTurn() {
   rr_commit_cv_.notify_all();
 }
 
-void DBImpl::ForegroundPartialFlush(ColumnFamilyData* cfd,
+void DBImpl::ForegroundPartialFlush(RRCtx* ctx, ColumnFamilyData* cfd,
                                     FileMetaData* file_meta, int level) {
   ROCKS_LOG_INFO(
       immutable_db_options_.info_log,
@@ -1253,7 +1277,7 @@ void DBImpl::ForegroundPartialFlush(ColumnFamilyData* cfd,
       "%d, OldFileNo: #%" PRIu64 "\n",
       cfd->GetName().c_str(), level, file_meta->fd.GetNumber());
   std::shared_ptr<RangeReduceOutputs> rroutput;
-  Status status = GetRangeReduceOutputs(level, cfd, rroutput, file_meta);
+  Status status = GetRangeReduceOutputs(ctx, level, cfd, rroutput, file_meta);
 
   if (!status.ok()) {
     ROCKS_LOG_ERROR(immutable_db_options_.info_log,
@@ -1270,7 +1294,7 @@ void DBImpl::ForegroundPartialFlush(ColumnFamilyData* cfd,
                           cfd->ioptions()->compaction_style);
   Arena arena;
   auto file_iter = cfd->table_cache()->NewIterator(
-      rr_read_options_, file_options_, cfd->internal_comparator(), *file_meta,
+      ctx->rr_read_options_, file_options_, cfd->internal_comparator(), *file_meta,
       /*range_del_agg=*/nullptr,
       cfd->GetLatestMutableCFOptions()->prefix_extractor, nullptr,
       cfd->internal_stats()->GetFileReadHist(0),
@@ -1285,7 +1309,7 @@ void DBImpl::ForegroundPartialFlush(ColumnFamilyData* cfd,
   for (;
        file_iter->Valid() &&
        cfd->internal_comparator().user_comparator()->CompareWithoutTimestamp(
-           rr_read_options_.range_start_key, ExtractUserKey(file_iter->key())) > 0;
+           ctx->rr_read_options_.range_start_key, ExtractUserKey(file_iter->key())) > 0;
        file_iter->Next()) {
     ParsedInternalKey parsed_key;
     // Not in assert(): NDEBUG would drop the parse.
@@ -1302,7 +1326,7 @@ void DBImpl::ForegroundPartialFlush(ColumnFamilyData* cfd,
     ROCKS_LOG_ERROR(immutable_db_options_.info_log,
                     "RangeReduce partial flush failed to read: %s",
                     file_iter->status().ToString().c_str());
-    range_reduce_seen_error_.store(true, std::memory_order_relaxed);
+    ctx->range_reduce_seen_error_.store(true, std::memory_order_relaxed);
     return;
   }
   ROCKS_LOG_INFO(immutable_db_options_.info_log,
@@ -1312,20 +1336,22 @@ void DBImpl::ForegroundPartialFlush(ColumnFamilyData* cfd,
                  new_file_meta->fd.GetNumber());
 }
 
-void DBImpl::AddPartialFileFlushRequest(RQueryFileOverlap overlap_type,
+void DBImpl::AddPartialFileFlushRequest(RRCtx* ctx, RQueryFileOverlap overlap_type,
                                         FileMetaData* file_meta, int level) {
-
+  if (ctx == nullptr) {
+    return;  // not a RangeReduce compaction
+  }
   if (file_meta->being_compacted) {
     return;
   }
   file_meta->being_compacted = true;
 
-  if (level != -1 && (level < decision_cell_.start_level_ ||
-                      level > decision_cell_.end_level_)) {
+  if (level != -1 && (level < ctx->decision_cell_.start_level_ ||
+                      level > ctx->decision_cell_.end_level_)) {
     file_meta->being_compacted = false;
     return;
   }
-  rr_marked_files_.push_back(file_meta);  // only files that stay marked
+  ctx->rr_marked_files_.push_back(file_meta);  // only files that stay marked
 
   ROCKS_LOG_INFO(immutable_db_options_.info_log,
                  "Adding partial flush request for Level: %d, Overlap Type: "
@@ -1333,7 +1359,7 @@ void DBImpl::AddPartialFileFlushRequest(RQueryFileOverlap overlap_type,
                  level, static_cast<int>(overlap_type),
                  file_meta->fd.GetNumber());
 
-  if (range_reduce_seen_error_.load(std::memory_order_relaxed)) {
+  if (ctx->range_reduce_seen_error_.load(std::memory_order_relaxed)) {
     ROCKS_LOG_ERROR(immutable_db_options_.info_log,
                     "Flush request ignored due to seen range reduce error.");
     return;
@@ -1342,9 +1368,9 @@ void DBImpl::AddPartialFileFlushRequest(RQueryFileOverlap overlap_type,
   auto cfh =
       static_cast_with_check<ColumnFamilyHandleImpl>(DefaultColumnFamily());
   ColumnFamilyData* cfd = cfh->cfd();
-  only_deletes_->SetColumnFamily(cfd->GetID());
+  ctx->only_deletes_->SetColumnFamily(cfd->GetID());
   uint64_t file_number = file_meta->fd.GetNumber();
-  only_deletes_->DeleteFile(level, file_number);
+  ctx->only_deletes_->DeleteFile(level, file_number);
 
   ROCKS_LOG_INFO(immutable_db_options_.info_log,
                  "Marked FileNo. #%llu for deletion from Level %d [%s..%s] "
@@ -1363,18 +1389,18 @@ void DBImpl::AddPartialFileFlushRequest(RQueryFileOverlap overlap_type,
     return;
   }
 
-  if (level == range_query_last_level_) {
+  if (level == ctx->range_query_last_level_) {
     if (overlap_type == RQueryFileOverlap::kTailOverlap ||
         overlap_type == RQueryFileOverlap::kContainedRQ) {
       ROCKS_LOG_INFO(immutable_db_options_.info_log,
                      "Processing foreground flush for Level: %d, File: %llu",
                      level, static_cast<unsigned long long>(file_number));
-      ForegroundPartialFlush(cfd, file_meta, level);
+      ForegroundPartialFlush(ctx, cfd, file_meta, level);
     }
     if (overlap_type == RQueryFileOverlap::kHeadOverlap ||
         overlap_type == RQueryFileOverlap::kContainedRQ) {
       RangeReduceFlushRequest req{
-          {{cfd, 0}}, RQueryFileOverlap::kHeadOverlap, file_meta, level};
+          {{cfd, 0}}, RQueryFileOverlap::kHeadOverlap, file_meta, level, ctx};
       {
         InstrumentedMutexLock l(&mutex_);
         SchedulePendingPartialRangeFlush(req);
@@ -1385,7 +1411,7 @@ void DBImpl::AddPartialFileFlushRequest(RQueryFileOverlap overlap_type,
       }
     }
   } else {
-    RangeReduceFlushRequest req{{{cfd, 0}}, overlap_type, file_meta, level};
+    RangeReduceFlushRequest req{{{cfd, 0}}, overlap_type, file_meta, level, ctx};
     {
       InstrumentedMutexLock l(&mutex_);
       SchedulePendingPartialRangeFlush(req);

@@ -171,7 +171,7 @@ bool ArenaWrappedDBIter::CanPerformRangeQueryCompaction(
         adm_ctx.pressure = db_impl_->rr_sampler_->Latest();
       }
       adm_ctx.history = &range_reduce::AdmissionHistory::Global();
-      adm_ctx.slot_busy = db_impl_->rr_slot_.load(std::memory_order_relaxed) ? 1 : 0;
+      adm_ctx.slot_busy = db_impl_->RRAllSlotsBusy() ? 1 : 0;
       auto decision = policy->Accept(est, adm_ctx);
       last_rr_trace_.score = decision.score;
       last_rr_trace_.threshold = decision.threshold;
@@ -296,8 +296,34 @@ void ArenaWrappedDBIter::ResumeBackgroundWork() {
   read_options_.enable_range_query_compaction = false;
   read_options_.range_start_key.clear();
   read_options_.range_end_key.clear();
-  db_impl_->rr_read_options_ = read_options_;
+  if (rr_ctx_ != nullptr) {
+    rr_ctx_->rr_read_options_ = read_options_;
+  }
+  read_options_.rr_ctx = nullptr;
   db_impl_->ContinueBackgroundWork();
+}
+
+// Every file of the decision levels that overlaps the query range may be marked and rewritten by this compaction, so its extent is
+// the query range widened by those files' bounds (one level either side, as the cell's level numbering is not trusted to the unit).
+void ArenaWrappedDBIter::ComputeRRExtent(const Version* v) {
+  ext_lo_ = read_options_.range_start_key;
+  ext_hi_ = read_options_.range_end_key;
+  const VersionStorageInfo* vsi = v->storage_info();
+  const Comparator* ucmp = cfd_->internal_comparator().user_comparator();
+  const int lo_l = std::max(0, local_cell_.GetStartLevel() - 1);
+  const int hi_l = std::min(vsi->num_levels() - 1, local_cell_.GetEndLevel() + 1);
+  // Only files that overlap the query range itself are marked, so one pass over those widens the extent enough.
+  const std::string qs = read_options_.range_start_key, qe = read_options_.range_end_key;
+  for (int l = lo_l; l <= hi_l; l++) {
+    for (FileMetaData* f : vsi->LevelFiles(l)) {
+      if (ucmp->Compare(f->smallest.user_key(), Slice(qe)) > 0 || ucmp->Compare(f->largest.user_key(), Slice(qs)) < 0) {
+        continue;
+      }
+      const std::string fs = f->smallest.user_key().ToString(), fl = f->largest.user_key().ToString();
+      if (ucmp->Compare(Slice(fs), Slice(ext_lo_)) < 0) ext_lo_ = fs;
+      if (ucmp->Compare(Slice(fl), Slice(ext_hi_)) > 0) ext_hi_ = fl;
+    }
+  }
 }
 
 struct ArenaWrappedDBIter::AsyncTail {
@@ -319,15 +345,16 @@ void ArenaWrappedDBIter::WaitAllTails() {
 
 Status ArenaWrappedDBIter::Reset(uint64_t& total_keys_read, bool& did_run_RR) {
   total_keys_read = db_iter_->GetKeysReadCount();
-  did_run_RR = holds_rr_slot_ && db_impl_->was_decision_true;
-
   if (!holds_rr_slot_) {
+    did_run_RR = false;
     return Status::OK();
   }
+  DBImpl::RRCtx* ctx = rr_ctx_;
+  did_run_RR = ctx->was_decision_true;
 
-  const auto ms_since_acquire = [this]() {
+  const auto ms_since_acquire = [ctx]() {
     return std::chrono::duration<double, std::milli>(
-               std::chrono::steady_clock::now() - db_impl_->rr_hold_start_)
+               std::chrono::steady_clock::now() - ctx->rr_hold_start_)
         .count();
   };
   last_rr_trace_.scan_end_ms = ms_since_acquire();  // scan finished; Reset begins
@@ -335,25 +362,27 @@ Status ArenaWrappedDBIter::Reset(uint64_t& total_keys_read, bool& did_run_RR) {
   if (range_reduce::AdmissionConfig::Global().rr_async_tail) {
     // Version A: return now; a worker does the tail of Reset() below with the slot still held, then releases it.
     // The worker touches only DBImpl state, the column family and these copies, never this iterator.
-    const bool err = db_impl_->rr_read_options_.enable_range_query_compaction && !db_iter_->status().ok();
+    const bool err = ctx->rr_read_options_.enable_range_query_compaction && !db_iter_->status().ok();
     const bool did = did_run_RR;
     const uint64_t keys_read = total_keys_read;
     ReadOptions cleared = read_options_;
     cleared.enable_range_query_compaction = false;
     cleared.range_start_key.clear();
     cleared.range_end_key.clear();
+    cleared.rr_ctx = nullptr;
     read_options_ = cleared;
     auto cell = std::make_shared<AsyncTail>();
     cell->trace = last_rr_trace_;
     pending_tail_ = cell;
     holds_rr_slot_ = false;  // the worker owns the slot now
+    rr_ctx_ = nullptr;
     DBImpl* db = db_impl_;
     ColumnFamilyData* cfd = cfd_;
     g_rr_tails_inflight.fetch_add(1, std::memory_order_acq_rel);
     const bool early = range_reduce::AdmissionConfig::Global().rr_early_release;
-    const uint64_t dgid = db_impl_->rr_diag_cur_id_;
-    const auto t0 = db_impl_->rr_hold_start_;
-    std::thread([db, cfd, cleared, err, did, keys_read, cell, early, t0, dgid]() {
+    const uint64_t dgid = ctx->rr_diag_cur_id_;
+    const auto t0 = ctx->rr_hold_start_;
+    std::thread([db, ctx, cfd, cleared, err, did, keys_read, cell, early, t0, dgid]() {
       const auto ms = [t0]() {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
       };
@@ -362,20 +391,20 @@ Status ArenaWrappedDBIter::Reset(uint64_t& total_keys_read, bool& did_run_RR) {
         // Version B: finish the scan-side work (partial flushes) with the slot held, move the per-compaction state
         // into a private struct, release the slot, then commit in slot-acquire order using only that struct.
         DBImpl::RRCommitState st;
-        const bool have = db->rr_read_options_.enable_range_query_compaction;
+        const bool have = ctx->rr_read_options_.enable_range_query_compaction;
         if (have) {
-          if (err) db->range_reduce_seen_error_.store(true, std::memory_order_relaxed);
-          db->rq_done.store(true);
-          db->WaitForRRPartialFlushes();
+          if (err) ctx->range_reduce_seen_error_.store(true, std::memory_order_relaxed);
+          ctx->rq_done.store(true);
+          db->WaitForRRPartialFlushes(ctx);
           tr.flushwait_ms = ms();
         }
-        const uint64_t ticket = db->DetachRRCommitState(&st);
-        db->was_decision_true = false;
-        db->rq_done.store(false);
-        db->rr_read_options_ = cleared;
+        const uint64_t ticket = db->DetachRRCommitState(ctx, &st);
+        ctx->was_decision_true = false;
+        ctx->rq_done.store(false);
+        ctx->rr_read_options_ = cleared;
         tr.hold_ms = ms();  // slot hold: acquire to release, the commit is not part of it
         if (did) range_reduce::AdmissionHistory::Global().RecordHoldMs(tr.hold_ms);
-        db->ReleaseRRSlot();
+        db->ReleaseRRSlot(ctx);
         db->RRWaitCommitTurn(ticket);
         if (have) db->CommitRRState(cfd, st);
         db->RRFinishCommitTurn();
@@ -405,37 +434,37 @@ Status ArenaWrappedDBIter::Reset(uint64_t& total_keys_read, bool& did_run_RR) {
         g_rr_tails_inflight.fetch_sub(1, std::memory_order_acq_rel);
         return;
       }
-      if (db->rr_read_options_.enable_range_query_compaction) {
-        if (err) db->range_reduce_seen_error_.store(true, std::memory_order_relaxed);
-        db->rq_done.store(true);
-        db->WaitForRRPartialFlushes();
+      if (ctx->rr_read_options_.enable_range_query_compaction) {
+        if (err) ctx->range_reduce_seen_error_.store(true, std::memory_order_relaxed);
+        ctx->rq_done.store(true);
+        db->WaitForRRPartialFlushes(ctx);
         tr.flushwait_ms = ms();
-        db->TakecareOfLeftoverPart(cfd);
+        db->TakecareOfLeftoverPart(ctx, cfd);
         tr.commit_ms = ms();
-        tr.tp_finish_ms = db->rr_tp_finish_ms_;
-        tr.tp_sync_ms = db->rr_tp_sync_ms_;
-        tr.tp_props_ms = db->rr_tp_props_ms_;
-        tr.tp_manifest_ms = db->rr_tp_manifest_ms_;
-        tr.tp_install_ms = db->rr_tp_install_ms_;
+        tr.tp_finish_ms = ctx->rr_tp_finish_ms_;
+        tr.tp_sync_ms = ctx->rr_tp_sync_ms_;
+        tr.tp_props_ms = ctx->rr_tp_props_ms_;
+        tr.tp_manifest_ms = ctx->rr_tp_manifest_ms_;
+        tr.tp_install_ms = ctx->rr_tp_install_ms_;
       }
       if (did) {
         tr.valid = true;
         tr.keys_read = keys_read;
-        tr.write_bytes = db->rr_last_write_bytes_;
-        tr.in_bytes = db->rr_last_in_bytes_;
-        tr.in_entries = db->rr_last_in_entries_;
-        tr.in_unknown = db->rr_last_in_unknown_;
-        tr.out_entries = db->rr_last_out_entries_;
+        tr.write_bytes = ctx->rr_last_write_bytes_;
+        tr.in_bytes = ctx->rr_last_in_bytes_;
+        tr.in_entries = ctx->rr_last_in_entries_;
+        tr.in_unknown = ctx->rr_last_in_unknown_;
+        tr.out_entries = ctx->rr_last_out_entries_;
         tr.hold_ms = ms();
         range_reduce::AdmissionHistory::Global().RecordHoldMs(tr.hold_ms);
       }
-      db->range_reduce_seen_error_.store(false, std::memory_order_relaxed);
-      db->was_decision_true = false;
-      db->rq_done.store(false);
-      db->rr_read_options_ = cleared;
+      ctx->range_reduce_seen_error_.store(false, std::memory_order_relaxed);
+      ctx->was_decision_true = false;
+      ctx->rq_done.store(false);
+      ctx->rr_read_options_ = cleared;
       db->ContinueBackgroundWork();
       tr.resume_ms = ms();
-      db->ReleaseRRSlot();
+      db->ReleaseRRSlot(ctx);
       db->RRDiagEnd(dgid);
       cell->trace = tr;
       cell->ready.store(true, std::memory_order_release);
@@ -443,46 +472,47 @@ Status ArenaWrappedDBIter::Reset(uint64_t& total_keys_read, bool& did_run_RR) {
     }).detach();
     return Status::OK();
   }
-  if (db_impl_->rr_read_options_.enable_range_query_compaction) {
+  if (ctx->rr_read_options_.enable_range_query_compaction) {
     if (!db_iter_->status().ok()) {
       // The output is incomplete: keep the input files.
-      db_impl_->range_reduce_seen_error_.store(true,
+      ctx->range_reduce_seen_error_.store(true,
                                                std::memory_order_relaxed);
     }
-    db_impl_->rq_done.store(true);
-    db_impl_->WaitForRRPartialFlushes();
+    ctx->rq_done.store(true);
+    db_impl_->WaitForRRPartialFlushes(ctx);
     last_rr_trace_.flushwait_ms = ms_since_acquire();  // partial flushes done
-    db_impl_->TakecareOfLeftoverPart(cfd_);
+    db_impl_->TakecareOfLeftoverPart(ctx, cfd_);
     last_rr_trace_.commit_ms = ms_since_acquire();  // leftover part committed
-    last_rr_trace_.tp_finish_ms = db_impl_->rr_tp_finish_ms_;
-    last_rr_trace_.tp_sync_ms = db_impl_->rr_tp_sync_ms_;
-    last_rr_trace_.tp_props_ms = db_impl_->rr_tp_props_ms_;
-    last_rr_trace_.tp_manifest_ms = db_impl_->rr_tp_manifest_ms_;
-    last_rr_trace_.tp_install_ms = db_impl_->rr_tp_install_ms_;
+    last_rr_trace_.tp_finish_ms = ctx->rr_tp_finish_ms_;
+    last_rr_trace_.tp_sync_ms = ctx->rr_tp_sync_ms_;
+    last_rr_trace_.tp_props_ms = ctx->rr_tp_props_ms_;
+    last_rr_trace_.tp_manifest_ms = ctx->rr_tp_manifest_ms_;
+    last_rr_trace_.tp_install_ms = ctx->rr_tp_install_ms_;
   }
   if (did_run_RR) {  // E4 trace; hold time feeds the policies' history
     last_rr_trace_.valid = true;
     last_rr_trace_.keys_read = total_keys_read;
-    last_rr_trace_.write_bytes = db_impl_->rr_last_write_bytes_;
-    last_rr_trace_.in_bytes = db_impl_->rr_last_in_bytes_;
-    last_rr_trace_.in_entries = db_impl_->rr_last_in_entries_;
-    last_rr_trace_.in_unknown = db_impl_->rr_last_in_unknown_;
-    last_rr_trace_.out_entries = db_impl_->rr_last_out_entries_;
+    last_rr_trace_.write_bytes = ctx->rr_last_write_bytes_;
+    last_rr_trace_.in_bytes = ctx->rr_last_in_bytes_;
+    last_rr_trace_.in_entries = ctx->rr_last_in_entries_;
+    last_rr_trace_.in_unknown = ctx->rr_last_in_unknown_;
+    last_rr_trace_.out_entries = ctx->rr_last_out_entries_;
     last_rr_trace_.hold_ms = std::chrono::duration<double, std::milli>(
                                  std::chrono::steady_clock::now() -
-                                 db_impl_->rr_hold_start_)
+                                 ctx->rr_hold_start_)
                                  .count();
     range_reduce::AdmissionHistory::Global().RecordHoldMs(
         last_rr_trace_.hold_ms);
   }
 
-  db_impl_->range_reduce_seen_error_.store(false, std::memory_order_relaxed);
-  db_impl_->was_decision_true = false;
-  db_impl_->rq_done.store(false);
+  ctx->range_reduce_seen_error_.store(false, std::memory_order_relaxed);
+  ctx->was_decision_true = false;
+  ctx->rq_done.store(false);
   ResumeBackgroundWork();
   last_rr_trace_.resume_ms = ms_since_acquire();  // background work resumed (release follows)
   holds_rr_slot_ = false;
-  db_impl_->ReleaseRRSlot();
+  rr_ctx_ = nullptr;
+  db_impl_->ReleaseRRSlot(ctx);
   return Status::OK();
 }
 
@@ -625,6 +655,7 @@ Status ArenaWrappedDBIter::Refresh(const std::string& start_key,
     dg_imm = cfd_->imm()->NumNotFlushed();
     qualifies = CanPerformRangeQueryCompaction(
         sv->current, entries_count, min_entries_shld_be_read_per_lvl);
+    if (qualifies) ComputeRRExtent(sv->current);
     db_impl_->ReturnAndCleanupSuperVersion(cfd_, sv);
   }
   if (!qualifies) {
@@ -634,26 +665,32 @@ Status ArenaWrappedDBIter::Refresh(const std::string& start_key,
     return plain_scan();
   }
 
-  if (!db_impl_->AcquireRRSlot()) {  // counts the attempt and the busy reject
-    db_impl_->RRDiagCand("busy", start_key, end_key, dg_l0, dg_imm, diag_levels_);
+  // Takes a free slot and reserves this query's key extent, or fails: no free slot ("busy"), or the extent overlaps a running
+  // compaction ("range_reject", only with more than one slot).
+  bool range_conflict = false;
+  DBImpl::RRCtx* ctx = db_impl_->AcquireRRSlot(ext_lo_, ext_hi_, &range_conflict);
+  if (ctx == nullptr) {
+    db_impl_->RRDiagCand(range_conflict ? "range_reject" : "busy", start_key, end_key, dg_l0, dg_imm, diag_levels_);
     return plain_scan();
   }
   if (range_reduce::AdmissionConfig::Global().rr_early_release &&
-      db_impl_->RRRangeOverlapsInflight(start_key, end_key)) {
-    // An earlier compaction that has released the slot is still committing in this key range.
+      db_impl_->RRRangeOverlapsInflight(ext_lo_, ext_hi_)) {
+    // An earlier compaction that has released its slot is still committing in this key extent.
     db_impl_->rr_busy_rejects_++;
     db_impl_->RRDiagCand("range_reject", start_key, end_key, dg_l0, dg_imm, diag_levels_);
-    db_impl_->ReleaseRRSlot();
+    db_impl_->ReleaseRRSlot(ctx);
     return plain_scan();
   }
+  rr_ctx_ = ctx;
   holds_rr_slot_ = true;
-  db_impl_->rr_read_options_ = read_options_;
+  read_options_.rr_ctx = ctx;  // iterators built from these options find this compaction's state through it
+  ctx->rr_read_options_ = read_options_;
   // Version B: keep this compaction's output file numbers out of obsolete-file scans until its commit is done.
-  if (range_reduce::AdmissionConfig::Global().rr_early_release) db_impl_->RRCapturePendingOutputs();
+  if (range_reduce::AdmissionConfig::Global().rr_early_release) db_impl_->RRCapturePendingOutputs(ctx);
 
   auto pause_status = db_impl_->PauseBackgroundWork();
   last_rr_trace_.pause_ms = std::chrono::duration<double, std::milli>(
-                                std::chrono::steady_clock::now() - db_impl_->rr_hold_start_)
+                                std::chrono::steady_clock::now() - ctx->rr_hold_start_)
                                 .count();  // background work paused and drained
   bool proceed = pause_status.ok();
   if (proceed && cfd_->GetSuperVersionNumber() != sv_number) {
@@ -666,22 +703,23 @@ Status ArenaWrappedDBIter::Refresh(const std::string& start_key,
   }
   if (!proceed) {
     ResumeBackgroundWork();
-    db_impl_->RRDropPendingOutputs(db_impl_->rr_pending_output_);
+    db_impl_->RRDropPendingOutputs(ctx->rr_pending_output_);
     holds_rr_slot_ = false;
     db_impl_->rr_declines_++;
-    db_impl_->ReleaseRRSlot();
+    db_impl_->ReleaseRRSlot(ctx);
+    rr_ctx_ = nullptr;
     read_options_.enable_range_query_compaction = false;
     read_options_.range_start_key.clear();
     read_options_.range_end_key.clear();
   } else {
     db_impl_->RRDiagCand("admitted", start_key, end_key, dg_l0, dg_imm, diag_levels_);
-    db_impl_->rr_diag_cur_id_ = db_impl_->RRDiagBegin(start_key, end_key);
-    // Publish the decision for DBIter and the partial flushes (slot holder).
-    db_impl_->decision_cell_ = local_cell_;
-    db_impl_->range_query_last_level_ = local_last_level_;
-    db_impl_->was_decision_true = true;
+    ctx->rr_diag_cur_id_ = db_impl_->RRDiagBegin(start_key, end_key);
+    // Publish the decision for DBIter and the partial flushes (this compaction's state).
+    ctx->decision_cell_ = local_cell_;
+    ctx->range_query_last_level_ = local_last_level_;
+    ctx->was_decision_true = true;
     db_impl_->rr_compactions_++;
-    db_impl_->added_last_table = false;
+    ctx->added_last_table = false;
   }
 
   return Refresh();

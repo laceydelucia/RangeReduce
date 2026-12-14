@@ -16,7 +16,7 @@ inline bool PrintRRCounters(rocksdb::DB *db, const rocksdb::Options &options,
   auto *impl = static_cast<DBImpl *>(db);
   os << "==== RangeReduce admission counters ====\n"
      << "gate attempts=" << impl->rr_attempts_
-     << " busy_rejects=" << impl->rr_busy_rejects_
+     << " busy_rejects=" << impl->rr_busy_rejects_ << " range_rejects=" << impl->rr_range_rejects_
      << " declines=" << impl->rr_declines_
      << " compactions=" << impl->rr_compactions_
      << " max_active=" << impl->rr_max_active_ << "\n";
@@ -42,8 +42,8 @@ inline bool PrintRRCounters(rocksdb::DB *db, const rocksdb::Options &options,
   if (db->GetProperty("rocksdb.estimate-pending-compaction-bytes", &pending)) {
     os << "pending_compaction_bytes_at_end=" << pending << "\n";
   }
-  const bool ok = impl->rr_max_active_ <= 1;  // not assert(): NDEBUG drops it
-  if (!ok) os << "FAIL: rr_max_active_ > 1\n";
+  const bool ok = impl->rr_max_active_ <= impl->rr_nslots_;  // not assert(): NDEBUG drops it
+  if (!ok) os << "FAIL: rr_max_active_ > rr_slots\n";
   os << "========================================\n";
   return ok;
 }

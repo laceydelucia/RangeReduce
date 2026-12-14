@@ -23,6 +23,7 @@
 #include <memory>
 #include <random>
 #include <string>
+#include <thread>
 
 #include "config_options.h"
 #include "db/arena_wrapped_db_iter.h"
@@ -115,6 +116,7 @@ static void Child(const std::string& path, const char* point, int ready_fd,
     setenv("RR_CRASH_SKIP", std::to_string(seed % 10).c_str(), 1);
   }
   if (getenv("RR_ASYNC_TAIL")) range_reduce::AdmissionConfig::Global().rr_async_tail = true;  // version A
+  if (getenv("RR_SLOTS")) range_reduce::AdmissionConfig::Global().rr_slots = atoi(getenv("RR_SLOTS"));
   if (getenv("RR_UNLOCKED_SYNC")) range_reduce::AdmissionConfig::Global().rr_unlocked_sync = true;  // sync outside the DB mutex
   if (getenv("RR_EARLY_RELEASE")) {  // version B
     range_reduce::AdmissionConfig::Global().rr_async_tail = true;
@@ -126,6 +128,8 @@ static void Child(const std::string& path, const char* point, int ready_fd,
   DestroyDB(path, o);
   DB* db;
   CHECK(DB::Open(o, path, &db).ok());
+  static_cast<ROCKSDB_NAMESPACE::DBImpl*>(db)->rr_nslots_ =
+      std::max(1, std::min(ROCKSDB_NAMESPACE::DBImpl::kRRMaxSlots, range_reduce::AdmissionConfig::Global().rr_slots));
   RefModel ref;
   BuildModel(&ref);
   for (auto& kv : ref.contents()) CHECK(db->Put(wo, kv.first, kv.second).ok());
@@ -135,7 +139,15 @@ static void Child(const std::string& path, const char* point, int ready_fd,
   CHECK(db->WaitForCompact(WaitForCompactOptions()).ok());
   CHECK(write(ready_fd, "R", 1) == 1);
 
+  // With --rr_slots > 1 a second thread runs queries at the same time (own iterator), so two compactions can be in flight.
+  int rr2 = 0;
+  std::thread second;
+  if (range_reduce::AdmissionConfig::Global().rr_slots > 1) {
+    second = std::thread([&] { rr2 = RunRRQueries(db, ro, seed + 7919, 1000); });
+  }
   int rr = RunRRQueries(db, ro, seed, 1000);
+  if (second.joinable()) second.join();
+  rr += rr2;
   fprintf(stderr, "child: no kill, %d RR queries\n", rr);
   delete db;
   _exit(0);  // reaching here means the kill point never fired
