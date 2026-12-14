@@ -1340,3 +1340,6 @@ Root cause (likely): the merge left TWO calls to CarryTombstoneToRangeReduceOutp
 
 ## 2026-12-14 10:09 — merge fix verified on delete tests; full merge gates rerunning (chain39 restarted)
 bin-m2 (duplicate tombstone carry removed + abandon queued partial flushes on background stop): delete_check_test plain x3: put40/del20_rr0/del20 VALID, missing INVALID (expected), rr_install_failures=0, no hangs; B2 x1: same. Fix committed on rr-merge-master (not pushed). chain39 restarted with the same gate list on the fixed tree (incremental build in build-m; old logs moved to logs/z_failed_run1); it pushes rr-merge-master to private/rr-single-slot and merges PR #1 only if every gate passes. chain37/38 remain stopped.
+
+## 2026-12-14 10:31 — extra seeds analysed (plain 2 vs 1 slot, 10 pairs, seeds 191-200, whole-run totals, t(9)=2.262)
+writer stopped +1473.8 +- 981.1 ms (6628 ms base; +22%; significant), writer p99 +546 +- 626 ms (n.s.), admitted median +53.7 +- 20.4 ms (sig), hold mean +47.0 +- 19.8 ms (sig), compactions -18.8 +- 6.6 (-12%), purged -82 +- 25 MB (-15%), RR write -327 +- 132 MB (-12%). Same direction in both batches of 5. This contradicts the earlier write-up line "same work done" for plain 2 vs 1 (5 seeds); not yet reconciled (earlier statement may have used a different window). Write-up updated; copies in ~/Downloads.
