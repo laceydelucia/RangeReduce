@@ -3,6 +3,84 @@
 Handoff file for later sessions/agents. Last updated 2026-12-08, work in
 progress. Detail on earlier sessions is in `DESIGN_NOTES.md`.
 
+## Unattended run plan (user, 2026-12-08: run everything within ~10 hours)
+
+Order, each step recorded in RESULTS.md as it finishes:
+1. Saved check, pass 2 (.vstats/saved_check/; pass1/ had 3 of 9 points on ow100,
+   points were taken from the free-running E0 run). Apply the user's c_run rules.
+   A changed c_run goes in common.POLICIES as --rr_c_run (do not rebuild: results
+   are keyed by binary hash).
+2. E1, and the C7 check (rho changes across phase_shift phases).
+3. 3 fresh seeds (2,3,4): each workload's winning rho, cb_full, RocksDB.
+4. E4 byte runs, E5, then E4 latency (e4lat, alone).
+5. E6, E7 (replay_e6.py, quiet machine), E8 figures/table.
+**Replay bug found and fixed (src/run_workload.cc):** a restored checkpoint had
+entry counts for only 20 files, so level selection saw far too few entries, the
+"paper" replay chose from wrong counts and some forced merges were refused.
+Saved-check passes 1 and 2 (and pass2_bad_restore/) are INVALID. With
+max_open_files = -1 on restore, replays match the original exactly. Evaluation
+runs keep using the old binary (.vstats/eval/bin-32e199d9671812fb/working_version,
+identical for fresh runs): pass RR_BIN. Replays use .vstats/replay_bin/.
+
+**Plan update (23:30):** E4 = run_eval --suite e4f (567 runs, seeds 2-4, all 7
+policies; seed 1 chose the oracle) with RR_BIN set to the old binary
+(.vstats/eval/bin-32e199d9671812fb/working_version) so results keep one directory.
+c_run = 0 (flag in common.POLICIES). Then E6, e4lat, E5 (c_run4600 ablation), E7,
+E8. Time left when written: about 8.5 h; cut E5, then E7, if short.
+Rules still in force: w = 1; no model tuning (diagnose and propose only);
+no commit or push; single-threaded engine; nothing alongside replays or latency.
+
+## Ninth session (2026-12-09): Saved correction, E4-E6 done
+
+- Replay instrumentation (`--rr_qdetail`, replay binary) and scripts/eval/saved_breakdown.py: control
+  queries read the same with and without a merge (ratio 1.000); overlapping queries save 0.4-1.5% of
+  bytes (10.5% on ow100_hotset_hot, where dropped obsolete entries explain ~82%); elsewhere obsolete
+  entries explain <8% and no component (files, blocks, levels) dominates. RESULTS.md has the table.
+- Frozen: Saved multiplier 8.5 (`--rr_saved_mult`, cost_benefit only), c_run 0. New binary
+  bin-92872a6c75e1d6ad; fixed-policy caches re-keyed (migrate2.py). It is a weak fit (per-workload
+  ratios -1 to 98, undefined where Saved = 0).
+- Pilot recheck (seeds 2-4): cb_full is 1.1-1.6 points worse than the best fixed rho on both write-heavy
+  pilots, within spread on the rest.
+- E4 (27 workloads, seeds 2-4): cb_full beats rho = 1/T on 17, beats the oracle on 12, loses to the oracle
+  by 1.1-1.8 points on 6 write-heavy/phase-shift workloads. Winner's curse ~0.5 points. ow0.01_hotset_uniform
+  is no longer below rho = 1/T (gap inside the spread).
+- e4lat: mean latency 0.45-0.69x RocksDB for cb_full; p99 1.4-4.5x worse on workloads with overwrites.
+- E6 (46 non-pilot decisions): Spearman(predicted Net, benefit) -0.02 (1K) / 0.07 (10K): no ranking power.
+- Mistakes caught: `e4pilot` first used seeds 1-3 (fixed to 2-4, seed 1 is fit data); the preflight (old binary, all policies) passed in full before e4f; the new binary
+  (bin-92872a6c75e1d6ad) passed --sanity on ow100_hotset_hot for cb_reads and cb_full (250000 keys matched,
+  0 mismatched, 0 log errors); the breakdown replays overlapped e4f runs.
+- Model weaknesses with evidence: see the end of RESULTS.md.
+
+## Eighth session (2026-12-08): release timings and sizing
+
+Release build at 069d61e, ow1 uniform, 900 queries, one run at a time, one seed.
+Runs in .vstats/c1_release/ (time_run.py). No errors in any db/LOG*.
+
+| | wall s | query GB | rr write GB | objective vs RocksDB | mean / p99 ms | compactions (to L3, L2) |
+|---|---|---|---|---|---|---|
+| 256 MB RocksDB | 343 | 24.56 | 0 | - | 52 / 62 | - |
+| 256 MB rho=1/T | 319 | 24.63 | 0.560 | +2.6% | 28 / 125 | 17 (14, 3) |
+| 32 MB RocksDB | 44 | 3.205 | 0 | - | 9.0 / 10.8 | - |
+| 32 MB rho=1/T | 40 | 3.178 | 0.069 | +1.3% | 4.1 / 54 | 18 (14, 4) |
+| 32 MB -lb 0 | 40 | 3.149 | 0.086 | +1.0% | 4.3 / 61 | 20 (17, 3) |
+
+- Both sizes: files in L1-L3, query compaction triggers, bytes slightly worse and
+  latency about halved. **Sizes agree: use 8x; 4x not needed.**
+- 900 overwrites never fill the buffer, so there is no flush or compaction after
+  the load in this workload.
+- check_reads passes at both sizes.
+- E0 and E3 done (RESULTS.md). On all six old pilots the best fixed rho beat
+  cb_full by 0.3-1.0 points.
+- Replay check (C8 / task 6) PASSES: "no compaction" replays are within 0.02-0.17%
+  of the original, compaction writes identical, repeats identical. Count
+  background work from the first replayed query on both sides: the checkpoint's
+  own flush and compaction happen before it. (.vstats/c1_release/replay_check.py)
+- User's workload fix: ow10 replaces ow1; phase_shift sized by volume
+  (1125/250/1125 queries). ow10 and phase_shift: 8 flushes, 15 compactions after
+  the load. 88 cached runs of unchanged workloads re-keyed (byte-identical).
+- Next: E3 rerun, refit F/a (frozen as flags in common.POLICIES so the binary and
+  fixed-rho results stay valid), cb pilots, Saved check, 3 fresh seeds, E4.
+
 ## Seventh session (2026-12-08): data-loss bug found and fixed
 
 - Release build in build-release/ works (needs `cmake -DUSE_RTTI=1`).

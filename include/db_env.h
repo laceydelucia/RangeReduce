@@ -457,20 +457,21 @@ public:
   // Cost-benefit scorer knobs (see lib/rocksdb/db/range_reduce_cost_benefit.h).
   float rr_write_weight = 1.0f; // w: relative cost of a written vs read byte [rr_w]
 
-  // Calibrated model constants (DESIGN_NOTES.md, fifth session).
-  // E1 setup: T=6, E=128, 4 MB buffer, 256 MB load, selectivity 0.1. Both
-  // depend on scale and shape; recalibrate for other configurations.
-  float rr_level_write_amp = 5.2f; // a_write [rr_a]
-  float rr_level_read_amp = 0.0f;  // a_read [rr_a_read]
+  // Frozen model constants (DESIGN_NOTES.md, "Frozen constants, 8x"): T=6,
+  // E=128, 512 KB buffer, 32 MB load. Recalibrate for other configurations.
+  float rr_level_write_amp = 5.6f; // a_write [rr_a]
+  float rr_level_read_amp = 6.0f;  // a_read [rr_a_read]
   double rr_horizon_factor = 1.0;  // F_hat horizon / H [rr_horizon_factor]
   long rr_load_ops = 0; // preload length; metrics count from its end [rr_load_ops]
   std::string rr_snaps; // ops to checkpoint before, comma separated [rr_snaps]
   bool rr_prior_only = false;      // E5: ignore O[b] [rr_prior_only]
   bool rr_avoided_term = true;     // [rr_avoided_term]
-  float rr_run_cost = 1.1e6f;      // c_run, bytes [rr_c_run]
+  float rr_run_cost = 4600.0f;     // c_run, bytes [rr_c_run]
+  float rr_saved_mult = 1.0f;      // factor on Obs * E in Saved [rr_saved_mult]
 
   // Measurement aids, off by default.
   bool rr_settle = false;  // wait for compactions before each range query
+  bool rr_qdetail = false; // write qdetail.csv: per-query, per-level read breakdown
   long rr_stop_after = -1; // no query-driven compaction after query N
   long rr_force_at = -1;   // query whose decision rr_force overrides
   std::string rr_force;    // "none", "paper" (rho = 1/T) or "i,j"

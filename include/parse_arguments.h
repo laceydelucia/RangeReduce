@@ -172,10 +172,17 @@ int parse_arguments(int argc, char *argv[], std::unique_ptr<DBEnv> &env) {
   args::ValueFlag<float> rr_run_cost_cmd(
       group1, "rr_run_cost", "Bytes per removed sorted run (c_run)",
       {"rr_c_run"});
+  args::ValueFlag<float> rr_saved_mult_cmd(
+      group1, "rr_saved_mult", "Factor on Obs * E in Saved [def: 1]",
+      {"rr_saved_mult"});
   args::ValueFlag<int> rr_settle_cmd(
       group1, "rr_settle",
       "Measurement aid: wait for compactions before each range query",
       {"rr_settle"});
+  args::ValueFlag<int> rr_qdetail_cmd(
+      group1, "rr_qdetail",
+      "Measurement aid: write qdetail.csv (per-query, per-level reads)",
+      {"rr_qdetail"});
   args::ValueFlag<long> rr_stop_after_cmd(
       group1, "rr_stop_after",
       "Measurement aid: no query-driven compaction after range query N",
@@ -315,8 +322,12 @@ int parse_arguments(int argc, char *argv[], std::unique_ptr<DBEnv> &env) {
     env->rr_avoided_term = args::get(rr_avoided_term_cmd) != 0;
   if (rr_run_cost_cmd)
     env->rr_run_cost = args::get(rr_run_cost_cmd);
+  if (rr_saved_mult_cmd)
+    env->rr_saved_mult = args::get(rr_saved_mult_cmd);
   if (rr_settle_cmd)
     env->rr_settle = args::get(rr_settle_cmd) != 0;
+  if (rr_qdetail_cmd)
+    env->rr_qdetail = args::get(rr_qdetail_cmd) != 0;
   if (rr_stop_after_cmd)
     env->rr_stop_after = args::get(rr_stop_after_cmd);
   if (rr_force_at_cmd)

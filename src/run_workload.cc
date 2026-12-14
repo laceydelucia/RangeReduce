@@ -102,6 +102,13 @@ int runWorkload(std::unique_ptr<DBEnv> &env) {
 
   PrintExperimentalSetup(env, buffer);
 
+  // A restored checkpoint must know every file's entry counts, as the run that
+  // wrote it did. RocksDB loads only 20 files' statistics at open unless
+  // max_open_files is unlimited; level selection then sees far too few entries.
+  if (db_snapshot_exist) {
+    options.max_open_files = -1;
+  }
+
   Status s = DB::Open(options, env->kDBPath, &db);
   if (!s.ok())
     std::cerr << s.ToString() << std::endl;
@@ -193,6 +200,16 @@ int runWorkload(std::unique_ptr<DBEnv> &env) {
          "Saved Bytes, Avoided Bytes, Net Benefit"
       << std::endl;
 #endif // TIMER
+  std::unique_ptr<Buffer> qdetail;
+  if (env->rr_qdetail) {
+    qdetail = std::make_unique<Buffer>("qdetail.csv");
+    (*qdetail) << "RQ Number, Level, Files Overlapping, Overlap File Bytes, "
+                  "Overlap Entries, Overlap Deletes, Cache Misses, "
+                  "Cache Hits, Block Read Count, Block Read Byte, "
+                  "Key Skipped, Delete Skipped, Iostat Bytes Read, "
+                  "Compacted" << std::endl;
+    rocksdb::get_perf_context()->EnablePerLevelPerfContext();
+  }
   RRScorerInputs scorer_inputs;
   auto exec_start = std::chrono::high_resolution_clock::now();
 
@@ -397,6 +414,7 @@ int runWorkload(std::unique_ptr<DBEnv> &env) {
         in.level_read_amp = env->rr_level_read_amp;
         in.avoided_term = env->rr_avoided_term;
         in.run_cost_bytes = env->rr_run_cost;
+        in.saved_multiplier = env->rr_saved_mult;
         scorer_inputs = in;
 
         RRPolicy policy = RRPolicy::kFixed;
@@ -433,6 +451,25 @@ int runWorkload(std::unique_ptr<DBEnv> &env) {
           env->enable_range_query_compaction &&
           (env->rr_stop_after < 0 || rq_seen <= env->rr_stop_after);
       const int sorted_runs = CountOverlappingRuns(db, start_key, end_key);
+      struct LevelOverlap {
+        uint64_t files = 0, bytes = 0, entries = 0, deletes = 0;
+      };
+      std::vector<LevelOverlap> overlap;
+      if (qdetail) {
+        ColumnFamilyMetaData cfm;
+        db->GetColumnFamilyMetaData(&cfm);
+        overlap.resize(cfm.levels.size());
+        for (size_t l = 0; l < cfm.levels.size(); l++) {
+          for (const auto &f : cfm.levels[l].files) {
+            if (f.smallestkey < end_key && f.largestkey >= start_key) {
+              overlap[l].files++;
+              overlap[l].bytes += f.size;
+              overlap[l].entries += f.num_entries;
+              overlap[l].deletes += f.num_deletions;
+            }
+          }
+        }
+      }
       SetPerfLevel(PerfLevel::kEnableCount);
       get_perf_context()->Reset();
       get_iostats_context()->Reset();
@@ -481,6 +518,28 @@ int runWorkload(std::unique_ptr<DBEnv> &env) {
           get_perf_context()->internal_key_skipped_count +
           get_perf_context()->internal_delete_skipped_count;
       total_query_block_bytes += block_bytes;
+      if (qdetail) {
+        const auto *byl = get_perf_context()->level_to_perf_context;
+        for (size_t l = 0; l < overlap.size(); l++) {
+          uint64_t miss = 0, hit = 0;
+          if (byl) {
+            auto f = byl->find(static_cast<uint32_t>(l));
+            if (f != byl->end()) {
+              miss = f->second.block_cache_miss_count;
+              hit = f->second.block_cache_hit_count;
+            }
+          }
+          (*qdetail) << (rq_seen) << ", " << l << ", " << overlap[l].files
+                     << ", " << overlap[l].bytes << ", " << overlap[l].entries
+                     << ", " << overlap[l].deletes << ", " << miss << ", "
+                     << hit << ", " << get_perf_context()->block_read_count
+                     << ", " << get_perf_context()->block_read_byte << ", "
+                     << get_perf_context()->internal_key_skipped_count << ", "
+                     << get_perf_context()->internal_delete_skipped_count
+                     << ", " << block_bytes << ", " << did_run_RR
+                     << std::endl;
+        }
+      }
       SetPerfLevel(PerfLevel::kDisable);
       {
         const RangeQueryDiagnostics *d = it->GetRangeReduceDiagnostics();
