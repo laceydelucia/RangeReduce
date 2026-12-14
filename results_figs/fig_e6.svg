@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="640" font-family="sans-serif" font-size="12">
+<text x="10" y="20" font-size="14">E6: predicted Net (bytes) vs measured benefit of the merge, N = 10K ops</text>
+<line x1="-779.087052650255" y1="60" x2="-779.087052650255" y2="580" stroke="#bbb"/><line x1="60" y1="326.5974537519204" x2="580" y2="326.5974537519204" stroke="#bbb"/>
+<text x="200.0" y="625">predicted Net (signed log10 bytes)</text><text x="8" y="320.0" transform="rotate(-90 12 320.0)">measured benefit (signed log10 bytes)</text>
+<circle cx="277.4230990310871" cy="86.42951582519271" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="364.2989121008476" cy="68.5126897549938" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="267.0802326534161" cy="67.59111980778084" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="313.56967367477307" cy="66.11486160197342" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="435.387333751564" cy="60.0" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="580.0" cy="66.68267078387555" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="347.647397394974" cy="66.81444269983365" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="311.3450081971889" cy="67.01826366683247" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="367.4598773030285" cy="62.03379986983748" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="378.2307322735769" cy="542.7304873513226" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="399.26359314568174" cy="543.3882439802231" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="426.10975358867654" cy="534.7662067593207" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="376.63821226338143" cy="128.03872237593316" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="334.7620835965885" cy="543.3906934751843" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="319.5178949259716" cy="106.8104006179172" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="260.96182499227723" cy="119.68996711140852" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="112.45750184007542" cy="97.01613914414128" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="277.7902840785962" cy="85.7497433508392" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="416.0467430183397" cy="542.8867885487239" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="405.1653774089018" cy="545.8081569260294" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="402.46595354635514" cy="547.7681457833701" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="60.0" cy="122.00818492316472" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="411.0656938038537" cy="77.80747968502402" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="260.96182499227723" cy="117.82664874194859" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="236.24582634580938" cy="106.11930117914557" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="219.0562224185266" cy="573.6887269645329" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="411.17983974308174" cy="97.89577264141366" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="457.29726562781576" cy="82.62591340737703" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="247.22134704008502" cy="88.14935742846058" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="112.23495311510436" cy="100.83834391982998" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="298.61538419934266" cy="528.3318966147709" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="405.45200458827134" cy="546.5808046651625" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="245.7871011285368" cy="117.58536408965898" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="367.17697131405345" cy="545.7182348201031" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="341.8298426999256" cy="132.81520901266043" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="486.1030415717497" cy="91.45246136916268" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="552.9322364616571" cy="101.68959770889956" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="340.7906433209396" cy="561.0627308453625" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="360.3541465259094" cy="579.0508155993374" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="417.286071577354" cy="547.0502112513454" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="275.7014842670712" cy="580.0" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="327.18487323940894" cy="545.6169980195643" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="156.67965833046722" cy="546.7080003897711" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="402.55754241213486" cy="546.2341494796949" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="433.7343182638511" cy="98.10235267838283" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<circle cx="281.10378965096413" cy="541.7607731301509" r="4" fill="#1f77b4" fill-opacity=".6"/>
+<text x="60" y="50">Spearman about 0.07 (46 non-pilot decisions)</text></svg>

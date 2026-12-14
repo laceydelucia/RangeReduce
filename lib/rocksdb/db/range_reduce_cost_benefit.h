@@ -5,7 +5,7 @@
 //   Net     = F * d * Saved - w * Write + Avoided
 //   Obs     = min(o_hat * sum q, sum q - max q)
 //   Write   = (sum q - Obs) * E + boundary remainders
-//   Saved   = Obs * E + c_run * (j - i)
+//   Saved   = m * Obs * E + c_run * (j - i)   (m = saved_multiplier, default 1)
 //   Moved   = E * sum_{k=i..j-1} q[k] * (j - k)
 //   Avoided = (a_read + w * a_write) * Moved
 #pragma once
@@ -26,6 +26,7 @@ struct ScoreParams {
   double level_read_amp = 0;     // a_read
   bool avoided_term = true;
   double run_cost_bytes = 0;     // c_run
+  double saved_multiplier = 1;   // one fitted factor on Obs * E (Saved only)
   double min_level_bytes = 0;    // minimum-volume floor, per level
 };
 
@@ -68,7 +69,7 @@ inline std::vector<IntervalScore> ScoreIntervals(
       s.obsolete_entries =
           std::max(0.0, std::min(p.obsolete_fraction * sum, sum - largest));
       s.write_bytes = (sum - s.obsolete_entries) * p.entry_bytes + boundary;
-      s.saved_bytes = s.obsolete_entries * p.entry_bytes +
+      s.saved_bytes = p.saved_multiplier * s.obsolete_entries * p.entry_bytes +
                       p.run_cost_bytes * (j - i);
       // In objective units: reads count 1, writes count w.
       s.avoided_bytes =

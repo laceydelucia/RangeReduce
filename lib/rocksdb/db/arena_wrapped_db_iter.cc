@@ -313,6 +313,7 @@ bool ArenaWrappedDBIter::CanPerformRangeQueryCompaction(
     p.level_read_amp = in.level_read_amp;
     p.avoided_term = in.avoided_term;
     p.run_cost_bytes = in.run_cost_bytes;
+    p.saved_multiplier = in.saved_multiplier;
     p.min_level_bytes =
         static_cast<double>(min_entries_shld_be_read_per_lvl) * p.entry_bytes;
     auto scores = range_reduce::ScoreIntervals(q, boundary_bytes, p);
