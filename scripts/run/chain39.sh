@@ -1,9 +1,9 @@
 #!/bin/bash
 # Merge PR #1 (rr-single-slot -> master, private repo only) after full gating of the merged tree (branch rr-merge-master, worktree rr-merge = master merged into rr-single-slot).
-# Waits for chain38 (logs/y/done or failed). Builds bin-m / bin-crash-m, gates, and ONLY IF EVERY GATE PASSES pushes rr-merge-master to private/rr-single-slot (fast-forward) and merges PR #1 through the API. Any failure writes logs/z/failed and nothing is pushed or merged.
+# Waits for chain36 (logs/w/done); runs BEFORE chain37/chain38 (they now wait for logs/z/done or failed). Builds bin-m / bin-crash-m, gates, and ONLY IF EVERY GATE PASSES pushes rr-merge-master to private/rr-single-slot (fast-forward) and merges PR #1 through the API. Any failure writes logs/z/failed and nothing is pushed or merged.
 ROOT=/Users/laceydelucia/RangeReduce/.claude/worktrees/rr-single-slot; PS=/Users/laceydelucia/RangeReduce/.claude/worktrees/rr-merge; cd $ROOT; mkdir -p logs/z
 fail(){ echo "$1" > $ROOT/logs/z/failed; exit 1; }
-while [ ! -f logs/y/done ] && [ ! -f logs/y/failed ]; do sleep 60; done
+while [ ! -f logs/w/done ]; do sleep 30; done
 mkdir -p $PS/build-m $PS/build-crash-m
 ( cd $PS/build-m && cmake -DCMAKE_BUILD_TYPE=Release $(cat $ROOT/scripts/run/cmake_flags.txt) -DRR_BIN_DIR=$ROOT/bin-m $PS > $ROOT/logs/z/cmake.log 2>&1 && make -j7 run_concurrent admission_test > $ROOT/logs/z/build.log 2>&1 ) || fail "build failed (logs/z/cmake.log, build.log)"
 ( cd $PS/build-crash-m && cmake -DCMAKE_BUILD_TYPE=Release $(cat $ROOT/scripts/run/cmake_flags.txt) -DFAIL_ON_WARNINGS=OFF -DWITH_GFLAGS=OFF -DCMAKE_CXX_FLAGS=-DRR_CRASH_TEST -DRR_BIN_DIR=$ROOT/bin-crash-m $PS > $ROOT/logs/z/cmake_crash.log 2>&1 && make -j7 crash_test > $ROOT/logs/z/build_crash.log 2>&1 ) || fail "crash build failed"
@@ -28,12 +28,17 @@ done
 sweep(){
   n=$1; shift
   env "$@" bash $ROOT/scripts/run/crash_sweep.sh $ROOT/bin-crash-m $ROOT/logs/z/crash_$n > $ROOT/logs/z/crash_$n.out 2>&1
-  [ "$(grep -c 'failures=0' $ROOT/logs/z/crash_$n.out)" = 11 ] && ! grep -qE 'exit=[1-9]|never fired|died before' $ROOT/logs/z/crash_$n.out || fail "crash sweep $n not clean"
+  [ "$(grep -c 'failures=0' $ROOT/logs/z/crash_$n.out)" = 11 ] && ! grep -qE 'exit=[1-9]|never fired|died before' $ROOT/logs/z/crash_$n.out
 }
-sweep S RR_SLOTS=1
-sweep A1 RR_ASYNC_TAIL=1
-sweep B2 RR_EARLY_RELEASE=1 RR_SLOTS=2
-sweep PB2 RR_EARLY_RELEASE=1 RR_NO_PAUSE=1 RR_SLOTS=2
+# two sweeps at a time (untimed gates); wait for both, then check both
+sweep S RR_SLOTS=1 & P1=$!
+sweep A1 RR_ASYNC_TAIL=1 & P2=$!
+wait $P1; R1=$?; wait $P2; R2=$?
+[ $R1 = 0 ] && [ $R2 = 0 ] || fail "crash sweep S or A1 not clean"
+sweep B2 RR_EARLY_RELEASE=1 RR_SLOTS=2 & P1=$!
+sweep PB2 RR_EARLY_RELEASE=1 RR_NO_PAUSE=1 RR_SLOTS=2 & P2=$!
+wait $P1; R1=$?; wait $P2; R2=$?
+[ $R1 = 0 ] && [ $R2 = 0 ] || fail "crash sweep B2 or PB2 not clean"
 echo "gates done $(date)" > logs/z/done_gates
 git -C $PS push private rr-merge-master:rr-single-slot > logs/z/push.out 2>&1 || fail "push failed (not a fast-forward?): see logs/z/push.out"
 python3 -I - > logs/z/merge.out 2>&1 <<PY || fail "merge failed: see logs/z/merge.out"
