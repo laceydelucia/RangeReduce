@@ -33,5 +33,5 @@ RangeReduce is a range query-aware LSM-engne that piggybacks on the reads perfor
 ## Workload Generator
 We use Tectonic as well as KV Workload Generator to generate workloads for our experiments. To learn more about KV-WorkloadGenerator, visit the [KV-WorkloadGenerator GitHub repository](https://github.com/SSD-Brandeis/KV-WorkloadGenerator) and [Tectonic](https://github.com/SSD-Brandeis/Tectonic).
 
-
-
+## Selective admission work in this fork
+Cost-benefit level selection, selective admission, multi-slot compactions and the evaluation and correctness tooling are described in [README_SELECTIVE_ADMISSION.md](README_SELECTIVE_ADMISSION.md).
