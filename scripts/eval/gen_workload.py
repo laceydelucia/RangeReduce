@@ -21,7 +21,7 @@ def main(argv=None):
     p.add_argument("--churn", choices=["uniform", "hot"], default="uniform")
     p.add_argument("--selectivity", type=float, default=0.1)
     p.add_argument("--phase-shift", action="store_true",
-                   help="read-heavy, write-heavy, read-heavy; equal op counts")
+                   help="read-heavy (45%% of queries), write-heavy (10%%), read-heavy")
     p.add_argument("--insert-heavy", action="store_true", help="new keys instead of overwrites")
     p.add_argument("--seed", type=int, default=1)
     a = p.parse_args(argv)
@@ -66,8 +66,11 @@ def main(argv=None):
     # (queries, writes per query) per phase
     if a.phase_shift:
         ratios = (a.ow_per_query / 100, a.ow_per_query * 100, a.ow_per_query / 100)
-        per_phase = a.queries / sum(1 / (1 + x) for x in ratios)  # ops
-        phases = [(max(1, round(per_phase / (1 + x))), x) for x in ratios]
+        # Sized by volume: 2,500 queries give 250 write-phase queries and so
+        # 25K overwrites (at the default --ow-per-query 1).
+        writes = max(1, round(0.1 * a.queries))
+        read = (a.queries - writes) // 2
+        phases = list(zip((read, writes, a.queries - writes - read), ratios))
     else:
         phases = [(a.queries, a.ow_per_query)]
 

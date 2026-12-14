@@ -1,7 +1,7 @@
 {
-  "pilot": ["ow100_uniform_uniform", "ow100_hotset_hot", "ow1_uniform_uniform",
-            "ow1_hotset_uniform", "ow0.01_hotset_uniform", "phase_shift"],
+  "pilot": ["ow100_uniform_uniform", "ow100_hotset_hot", "ow10_uniform_uniform",
+            "ow10_hotset_uniform", "ow0.01_hotset_uniform", "phase_shift"],
   "pilot_c_run_extra": ["ow100_hotset_hot_sel0.01", "ow0.01_hotset_uniform_sel0.01"],
   "latency_held_out": ["ow0.01_uniform_uniform", "ow0.01_hotset_hot", "ow100_uniform_hot",
-                       "ow100_hotset_uniform", "ow1_uniform_hot", "phase_shift_uniform"]
+                       "ow100_hotset_uniform", "ow10_uniform_hot", "phase_shift_uniform"]
 }

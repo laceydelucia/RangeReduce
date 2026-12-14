@@ -29,8 +29,14 @@ POLICIES = {
     "merge_bottom": rr("--lb", "0.000000"),  # same flags as rho_0
     **{k: rr("--lb", f"{v:.6f}") for k, v in RHOS.items()},
     "adaptive_rho": rr("--rr_policy", "adaptive_rho"),
-    "cb_reads": rr("--rr_policy", "cost_benefit", "--rr_avoided_term", "0"),
-    "cb_full": rr("--rr_policy", "cost_benefit", "--rr_avoided_term", "1"),
+    # c_run = 0: the Saved check could not fit it (DESIGN_NOTES.md, "Saved check
+    # result"). The binary default is still 4600 bytes.
+    # Saved multiplier 8.5: the one factor fitted on the pilots' replays (DESIGN_NOTES.md,
+    # "Saved correction"). 1.0 is "Saved as modeled" (the E5 ablation).
+    "cb_reads": rr("--rr_policy", "cost_benefit", "--rr_avoided_term", "0", "--rr_c_run", "0",
+                   "--rr_saved_mult", "8.5"),
+    "cb_full": rr("--rr_policy", "cost_benefit", "--rr_avoided_term", "1", "--rr_c_run", "0",
+                  "--rr_saved_mult", "8.5"),
 }
 
 
