@@ -15,6 +15,12 @@ option(WITH_TRACE_TOOLS OFF)
 
 add_subdirectory(lib/rocksdb)
 
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/lib/KV-WorkloadGenerator/CMakeLists.txt)
+    add_subdirectory(lib/KV-WorkloadGenerator)
+endif()
+
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/lib/tectonic/Cargo.toml)
+
 add_custom_target(tectonic-cli ALL
     COMMAND cargo build --release
     COMMAND ${CMAKE_COMMAND} -E copy
@@ -23,6 +29,7 @@ add_custom_target(tectonic-cli ALL
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/lib/tectonic
     COMMENT "Building tectonic in release mode"
 )
+endif()
 
 set(SOURCES
     src/aux_time.cc 
@@ -44,13 +51,16 @@ target_include_directories(working_version PRIVATE
 )
 
 target_compile_options(working_version PRIVATE -O2)
+target_compile_definitions(working_version PRIVATE TIMER PROFILE)
 
 target_link_libraries(working_version PRIVATE
     rocksdb
     Threads::Threads
 )
 
-add_dependencies(working_version tectonic-cli)
+if(TARGET tectonic-cli)
+    add_dependencies(working_version tectonic-cli)
+endif()
 set_target_properties(working_version PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/bin
 )
