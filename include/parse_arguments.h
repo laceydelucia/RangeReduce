@@ -170,6 +170,8 @@ int parse_arguments(int argc, char *argv[], std::unique_ptr<DBEnv> &env) {
       group1, "rr_early_release", "RangeReduce version B: release the slot before the commit (implies --rr_async_tail) [def: 0]", {"rr_early_release"});
   args::ValueFlag<int> rr_async_tail_cmd(
       group1, "rr_async_tail", "RangeReduce version A: the query returns at scan end; a worker finishes the commit tail and releases the slot [def: 0]", {"rr_async_tail"});
+  args::ValueFlag<int> rr_unlocked_sync_cmd(
+      group1, "rr_unlocked_sync", "RangeReduce commit: sync outputs without the DB mutex [def: 0]", {"rr_unlocked_sync"});
   args::ValueFlag<int> rr_parallel_sync_cmd(
       group1, "rr_parallel_sync", "RangeReduce commit: sync+close the output files concurrently [def: 0]", {"rr_parallel_sync"});
   args::ValueFlag<int> adm_max_inflight_cmd(
@@ -341,6 +343,7 @@ int parse_arguments(int argc, char *argv[], std::unique_ptr<DBEnv> &env) {
     if (rr_async_tail_cmd) adm.rr_async_tail = args::get(rr_async_tail_cmd) != 0;
     if (rr_early_release_cmd) adm.rr_early_release = args::get(rr_early_release_cmd) != 0;
     if (adm.rr_early_release) adm.rr_async_tail = true;
+    if (rr_unlocked_sync_cmd) adm.rr_unlocked_sync = args::get(rr_unlocked_sync_cmd) != 0;
     if (rr_parallel_sync_cmd) adm.rr_parallel_sync = args::get(rr_parallel_sync_cmd) != 0;
     if (adm_kq_cycle_cmd) adm.kq_cycle_ms = args::get(adm_kq_cycle_cmd);
     if (adm_adaptive_rate_cmd) adm.adaptive_rate = args::get(adm_adaptive_rate_cmd);

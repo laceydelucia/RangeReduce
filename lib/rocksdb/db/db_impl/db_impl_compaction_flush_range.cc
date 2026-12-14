@@ -1,6 +1,7 @@
 // This file contain implementation for range query driven flush and compactions
 // It would be quite similar to db_impl_compaction_flush.cc
 
+#include <optional>
 #include <fstream>
 #include <future>
 #include <iostream>
@@ -847,7 +848,11 @@ void DBImpl::CommitRRState(ColumnFamilyData* cfd_, RRCommitState& st) {
   }
 
   {
-    InstrumentedMutexLock l(&mutex_);
+    // --rr_unlocked_sync 1: Finish/Flush/Sync/Close of the outputs run without the DB mutex (they touch only this commit's builders
+    // and files); it is taken before the SFM/manifest/install steps. Default 0 keeps the mutex across everything, as before.
+    const bool unlocked_sync = range_reduce::AdmissionConfig::Global().rr_unlocked_sync;
+    std::optional<InstrumentedMutexLock> db_lock;
+    if (!unlocked_sync) db_lock.emplace(&mutex_);
 
     Status ss;
     std::unique_ptr<VersionEdit> add_files_ = std::make_unique<VersionEdit>();
@@ -932,6 +937,9 @@ void DBImpl::CommitRRState(ColumnFamilyData* cfd_, RRCommitState& st) {
       }
     }
     st.tp_sync_ms += tp_ms(tpw, TpClock::now());
+    if (unlocked_sync) {
+      db_lock.emplace(&mutex_);
+    }
     for (auto& pe : pending) {
       {
         int level = pe.level;
@@ -1174,6 +1182,44 @@ void DBImpl::RRWaitCommitTurn(uint64_t ticket) {
     ROCKS_LOG_INFO(immutable_db_options_.info_log, "[rr-b] commit ticket=%" PRIu64 " waits for earlier commit", ticket);
   }
   rr_commit_cv_.wait(l, [&] { return rr_commit_serving_ == ticket; });
+}
+
+static FILE* RRDiagFile() {
+  static FILE* f = [] {
+    const char* b = getenv("RR_DIAG_FILE");
+    if (!b) return static_cast<FILE*>(nullptr);
+    FILE* x = fopen((std::string(b) + ".cand.csv").c_str(), "w");
+    if (x) fprintf(x, "t_s,outcome,start,end,nactive,overlap_any,act_start,act_end,l0,imm\n");
+    return x;
+  }();
+  return f;
+}
+static double RRDiagNow() {
+  static const auto t0 = std::chrono::steady_clock::now();
+  return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+uint64_t DBImpl::RRDiagBegin(const std::string& s, const std::string& e) {
+  if (!RRDiagFile()) return 0;
+  std::lock_guard<std::mutex> l(rr_diag_mu_);
+  rr_diag_active_.push_back({++rr_diag_next_id_, s, e});
+  return rr_diag_next_id_;
+}
+void DBImpl::RRDiagEnd(uint64_t id) {
+  if (!id) return;
+  std::lock_guard<std::mutex> l(rr_diag_mu_);
+  for (size_t i = 0; i < rr_diag_active_.size(); i++)
+    if (rr_diag_active_[i].id == id) { rr_diag_active_.erase(rr_diag_active_.begin() + i); break; }
+}
+void DBImpl::RRDiagCand(const char* outcome, const std::string& s, const std::string& e, uint64_t l0, uint64_t imm, const std::string& levels) {
+  FILE* f = RRDiagFile();
+  if (!f) return;
+  std::lock_guard<std::mutex> l(rr_diag_mu_);
+  int ov = 0;
+  for (const auto& a : rr_diag_active_) if (!(a.s > e || s > a.e)) ov = 1;
+  fprintf(f, "%.4f,%s,%s,%s,%zu,%d,%s,%s,%" PRIu64 ",%" PRIu64 ",%s\n", RRDiagNow(), outcome, s.c_str(), e.c_str(),
+          rr_diag_active_.size(), ov, rr_diag_active_.empty() ? "" : rr_diag_active_[0].s.c_str(),
+          rr_diag_active_.empty() ? "" : rr_diag_active_[0].e.c_str(), l0, imm, levels.c_str());
+  fflush(f);
 }
 
 bool DBImpl::RRRangeOverlapsInflight(const std::string& s, const std::string& e) {

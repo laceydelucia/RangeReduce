@@ -564,6 +564,16 @@ class DBImpl : public DB {
   // Key ranges of compactions that have released the slot but not yet committed (ticket -> [start,end]).
   std::vector<std::pair<uint64_t, std::pair<std::string, std::string>>> rr_inflight_ranges_;
   bool RRRangeOverlapsInflight(const std::string& s, const std::string& e);
+  // --- diagnostic (env RR_DIAG_FILE): who is active, and one row per query that reaches the RR decision ---
+  struct RRDiagActive { uint64_t id; std::string s, e; };
+  std::mutex rr_diag_mu_;
+  std::vector<RRDiagActive> rr_diag_active_;
+  uint64_t rr_diag_next_id_ = 0;
+  uint64_t rr_diag_cur_id_ = 0;  // slot holder only
+  uint64_t RRDiagBegin(const std::string& s, const std::string& e);
+  void RRDiagEnd(uint64_t id);
+  void RRDiagCand(const char* outcome, const std::string& s, const std::string& e, uint64_t l0, uint64_t imm, const std::string& levels = std::string());
+  int RRDiagPaused() { return bg_work_paused_; }  // caller holds mutex_
 
   std::unordered_map<int, std::queue<std::shared_ptr<RangeReduceOutputs>>>
       range_reduce_outputs_;

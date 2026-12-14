@@ -115,6 +115,7 @@ class ArenaWrappedDBIter : public Iterator {
     // split of commit_ms - flushwait_ms: output Finish, Flush+Sync+Close, input properties reads, LogAndApply, SuperVersion install
     double tp_finish_ms = 0, tp_sync_ms = 0, tp_props_ms = 0, tp_manifest_ms = 0, tp_install_ms = 0;
   } last_rr_trace_;
+  std::string diag_levels_;  // diagnostic: per-level counts of the last decision
 
   Status GetProperty(std::string prop_name, std::string* prop) override;
 

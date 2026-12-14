@@ -114,6 +114,29 @@ bool ArenaWrappedDBIter::CanPerformRangeQueryCompaction(
   last_rr_trace_.pred_boundary_bytes = est.total_boundary_bytes;
   last_rr_trace_.pred_hold_ms = range_reduce::AdmissionHistory::Global().HoldMs();
 
+  static const bool rr_diag_on = getenv("RR_DIAG_FILE") != nullptr;
+  if (rr_diag_on) {
+    // Diagnostic: per-level in-range count, qualify flag, ratio, and how many files are marked being_compacted (whole level / overlapping the range).
+    std::string d;
+    const Comparator* ucmp = cfd_->internal_comparator().user_comparator();
+    for (const auto& lo : est.levels) {
+      int lvl = lo.level;  // 1-based in estimator; log both candidate indexes' marks via lvl-1
+      int bc_all = 0, bc_rng = 0;
+      if (lvl - 1 >= 0 && lvl - 1 < storage_info->num_levels()) {
+        for (FileMetaData* f : storage_info->LevelFiles(lvl - 1)) {
+          if (!f->being_compacted) continue;
+          bc_all++;
+          if (ucmp->Compare(f->smallest.user_key(), Slice(read_options_.range_end_key)) <= 0 &&
+              ucmp->Compare(f->largest.user_key(), Slice(read_options_.range_start_key)) >= 0) bc_rng++;
+        }
+      }
+      char b[200];
+      snprintf(b, sizeof b, "%sL%d:%lld/%d/%d/%d/%.3f/%d/%d/%d", d.empty() ? "" : "|", lvl, lo.entries_in_range,
+               lo.files_overlapping, lo.files_partial, lo.files_total, lo.ratio_to_next, lo.qualifies ? 1 : 0, bc_all, bc_rng);
+      d += b;
+    }
+    diag_levels_ = d;
+  }
   int num_levels_are_overlapping = est.levels_qualifying;
   std::vector<float> decision_matrix_meta_data;
   std::vector<int> succinct_kv_lvls;
@@ -328,8 +351,9 @@ Status ArenaWrappedDBIter::Reset(uint64_t& total_keys_read, bool& did_run_RR) {
     ColumnFamilyData* cfd = cfd_;
     g_rr_tails_inflight.fetch_add(1, std::memory_order_acq_rel);
     const bool early = range_reduce::AdmissionConfig::Global().rr_early_release;
+    const uint64_t dgid = db_impl_->rr_diag_cur_id_;
     const auto t0 = db_impl_->rr_hold_start_;
-    std::thread([db, cfd, cleared, err, did, keys_read, cell, early, t0]() {
+    std::thread([db, cfd, cleared, err, did, keys_read, cell, early, t0, dgid]() {
       const auto ms = [t0]() {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
       };
@@ -376,6 +400,7 @@ Status ArenaWrappedDBIter::Reset(uint64_t& total_keys_read, bool& did_run_RR) {
           tr.out_entries = st.last_out_entries;
         }
         cell->trace = tr;
+        db->RRDiagEnd(dgid);
         cell->ready.store(true, std::memory_order_release);
         g_rr_tails_inflight.fetch_sub(1, std::memory_order_acq_rel);
         return;
@@ -411,6 +436,7 @@ Status ArenaWrappedDBIter::Reset(uint64_t& total_keys_read, bool& did_run_RR) {
       db->ContinueBackgroundWork();
       tr.resume_ms = ms();
       db->ReleaseRRSlot();
+      db->RRDiagEnd(dgid);
       cell->trace = tr;
       cell->ready.store(true, std::memory_order_release);
       g_rr_tails_inflight.fetch_sub(1, std::memory_order_acq_rel);
@@ -590,26 +616,33 @@ Status ArenaWrappedDBIter::Refresh(const std::string& start_key,
   read_options_.range_end_key = end_key;
   uint64_t sv_number = 0;
   bool qualifies = false;
+  uint64_t dg_l0 = 0, dg_imm = 0;
+  diag_levels_.clear();
   {
     SuperVersion* sv = cfd_->GetReferencedSuperVersion(db_impl_);
     sv_number = sv->version_number;
+    dg_l0 = sv->current->storage_info()->NumLevelFiles(0);
+    dg_imm = cfd_->imm()->NumNotFlushed();
     qualifies = CanPerformRangeQueryCompaction(
         sv->current, entries_count, min_entries_shld_be_read_per_lvl);
     db_impl_->ReturnAndCleanupSuperVersion(cfd_, sv);
   }
   if (!qualifies) {
     db_impl_->rr_attempts_++;  // AcquireRRSlot counts the others
+    db_impl_->RRDiagCand("decline", start_key, end_key, dg_l0, dg_imm, diag_levels_);
     db_impl_->rr_declines_++;
     return plain_scan();
   }
 
   if (!db_impl_->AcquireRRSlot()) {  // counts the attempt and the busy reject
+    db_impl_->RRDiagCand("busy", start_key, end_key, dg_l0, dg_imm, diag_levels_);
     return plain_scan();
   }
   if (range_reduce::AdmissionConfig::Global().rr_early_release &&
       db_impl_->RRRangeOverlapsInflight(start_key, end_key)) {
     // An earlier compaction that has released the slot is still committing in this key range.
     db_impl_->rr_busy_rejects_++;
+    db_impl_->RRDiagCand("range_reject", start_key, end_key, dg_l0, dg_imm, diag_levels_);
     db_impl_->ReleaseRRSlot();
     return plain_scan();
   }
@@ -641,6 +674,8 @@ Status ArenaWrappedDBIter::Refresh(const std::string& start_key,
     read_options_.range_start_key.clear();
     read_options_.range_end_key.clear();
   } else {
+    db_impl_->RRDiagCand("admitted", start_key, end_key, dg_l0, dg_imm, diag_levels_);
+    db_impl_->rr_diag_cur_id_ = db_impl_->RRDiagBegin(start_key, end_key);
     // Publish the decision for DBIter and the partial flushes (slot holder).
     db_impl_->decision_cell_ = local_cell_;
     db_impl_->range_query_last_level_ = local_last_level_;

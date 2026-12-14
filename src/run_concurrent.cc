@@ -502,6 +502,31 @@ int main(int argc, char **argv) {
   std::atomic<bool> poll_stop{false};
   double stopped_ms = 0, delayed_ms = 0;
   uint64_t polls = 0, max_imm = 0, max_l0 = 0;
+  std::thread diag_sampler;
+  std::atomic<bool> diag_stop{false};
+  if (const char* dbase = getenv("RR_DIAG_FILE")) {
+    diag_sampler = std::thread([&, dbase] {
+      FILE* f = fopen((std::string(dbase) + ".samp.csv").c_str(), "w");
+      if (!f) return;
+      fprintf(f, "t_s,mutex_wait_ms,stopped,imm,l0,slot_held,bg_paused\n");
+      auto* dimpl = static_cast<DBImpl*>(db);
+      long long ds = Now();
+      while (!diag_stop.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        long long a = Now();
+        int paused;
+        { InstrumentedMutexLock l(dimpl->mutex()); paused = dimpl->RRDiagPaused(); }
+        double wait_ms = (Now() - a) / 1e6;
+        uint64_t stopped = 0, imm = 0, l0 = 0;
+        db->GetIntProperty("rocksdb.is-write-stopped", &stopped);
+        db->GetIntProperty("rocksdb.num-immutable-mem-table", &imm);
+        db->GetIntProperty("rocksdb.num-files-at-level0", &l0);
+        fprintf(f, "%.3f,%.3f,%d,%d,%d,%d,%d\n", (a - ds) / 1e9, wait_ms, (int)stopped, (int)imm, (int)l0,
+                (int)dimpl->rr_slot_.load(), paused);
+      }
+      fclose(f);
+    });
+  }
   std::thread poller([&] {
     long long last = Now();
     while (!poll_stop.load()) {
@@ -525,6 +550,8 @@ int main(int argc, char **argv) {
   ArenaWrappedDBIter::WaitAllTails();  // version A workers must release their slots before anything below reads or closes the DB
   poll_stop = true;
   poller.join();
+  diag_stop = true;
+  if (diag_sampler.joinable()) diag_sampler.join();
   double elapsed = (Now() - t0_ns) / 1e9 - o.warmup;
 
   LatHist all, svc, wall;
