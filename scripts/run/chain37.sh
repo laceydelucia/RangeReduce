@@ -1,9 +1,9 @@
 #!/bin/bash
 # Version B + pause removal + lock change (--rr_unlocked_sync 1): tests whether B's ~25 ms acquire wait (DB mutex held by the previous commit's sync) disappears.
-# Waits for chain36 (logs/w/done). Gates first (stress, malloc-debug stress, delete tests, crash sweep with RR_UNLOCKED_SYNC RR_NO_PAUSE RR_EARLY_RELEASE; none overlaps a timed run), then 10 runs interleaved: Bp1 (B, pause removal, lock kept) vs Bp1u (same + --rr_unlocked_sync 1), seeds 191-195 -> logs/x.
+# Waits for chain39 (logs/z/done or failed; chain39 runs first). Gates first (stress, malloc-debug stress, delete tests, crash sweep with RR_UNLOCKED_SYNC RR_NO_PAUSE RR_EARLY_RELEASE; none overlaps a timed run), then 10 runs interleaved: Bp1 (B, pause removal, lock kept) vs Bp1u (same + --rr_unlocked_sync 1), seeds 191-195 -> logs/x.
 ROOT=/Users/laceydelucia/RangeReduce/.claude/worktrees/rr-single-slot; cd $ROOT; mkdir -p logs/x
 fail(){ echo "$1" > $ROOT/logs/x/failed; exit 1; }
-while [ ! -f logs/w/done ]; do sleep 60; done
+while [ ! -f logs/z/done ] && [ ! -f logs/z/failed ]; do sleep 60; done
 W3=$ROOT/bin-p-B1U/run_concurrent
 bash $ROOT/scripts/run/stress_race.sh $W3 $ROOT/logs/x/stress $ROOT/logs/fix/small/base 300000 Y1 > $ROOT/logs/x/stress.out 2>&1
 grep -q "^VALID stress_Y1" $ROOT/logs/x/stress.out || fail "stress B+nopause+unlocked not valid"
