@@ -505,6 +505,7 @@ class DBImpl : public DB {
   struct RRCommitState;
   void TryCleaningUpRangeReduce(ColumnFamilyData* cfd, JobContext *job_context, RRCommitState& st);
   void SchedulePartialFileFlush();
+  void AbandonRRPartialFlushRequests();  // mutex_ held: drop queued partial flushes when background work is stopped
   void WaitForRRPartialFlushes(RRCtx* ctx);  // until every partial flush requested by ctx has finished
   static void UnschedulePartialFlushCallback(void* arg);
   Status FlushPartialFile(ColumnFamilyData* cfd,

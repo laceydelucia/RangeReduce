@@ -485,7 +485,6 @@ bool DBIter::FindNextUserEntryInternal(bool skipping_saved_key,
             CarryTombstoneToRangeReduceOutput();
             // Arrange to skip all upcoming entries for this key since
             // they are hidden by this deletion.
-            CarryTombstoneToRangeReduceOutput();
             if (timestamp_lb_) {
               saved_key_.SetInternalKey(ikey_);
               saved_key_.SetLevel(ikey_.level);

@@ -415,6 +415,24 @@ void DBImpl::GetRangeReduceTableForLevel(RRCtx* ctx, int level, ColumnFamilyData
                  static_cast<unsigned long long>(file_number), level);
 }
 
+// Background work is stopped (error or shutdown): no queued request will ever run, so abandon them. Otherwise
+// flush_outstanding never reaches 0 and the query thread waits forever in WaitForRRPartialFlushes.
+void DBImpl::AbandonRRPartialFlushRequests() {
+  mutex_.AssertHeld();
+  while (!range_reduce_flush_queue_.empty()) {
+    RangeReduceFlushRequest req = range_reduce_flush_queue_.front();
+    range_reduce_flush_queue_.pop_front();
+    for (const auto& iter : req.cfd_to_max_mem_id_to_persist) {
+      iter.first->UnrefAndTryDelete();
+    }
+    if (req.ctx != nullptr) {
+      req.ctx->range_reduce_seen_error_.store(true, std::memory_order_relaxed);  // the compaction is discarded
+      req.ctx->flush_outstanding--;
+    }
+  }
+  range_queries_complete_cv_.SignalAll();
+}
+
 Status DBImpl::BackgroundPartialFlush(bool* made_progress,
                                       JobContext* job_context,
                                       LogBuffer* log_buffer,
@@ -435,6 +453,7 @@ Status DBImpl::BackgroundPartialFlush(bool* made_progress,
   }
 
   if (!status.ok()) {
+    AbandonRRPartialFlushRequests();
     return status;
   }
 
@@ -768,6 +787,10 @@ void DBImpl::WaitForRRPartialFlushes(RRCtx* ctx) {
       InstrumentedMutexLock l(&mutex_);
       // Only this compaction's requests count: another compaction's (possibly still waiting for its scan to end) must not delay it.
       if (ctx->flush_outstanding.load() <= 0) {
+        return;
+      }
+      if (shutting_down_.load(std::memory_order_acquire) && bg_partial_flush_scheduled_ == 0) {
+        AbandonRRPartialFlushRequests();  // SchedulePartialFileFlush no longer schedules during shutdown
         return;
       }
       if (!reported && immutable_db_options_.clock->NowMicros() - t0 > 3000000) {
