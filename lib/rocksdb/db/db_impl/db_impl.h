@@ -550,8 +550,12 @@ class DBImpl : public DB {
     std::unique_ptr<std::list<uint64_t>::iterator> pending_output;  // keeps this compaction's output file numbers out of obsolete-file scans
     uint64_t last_write_bytes = 0, last_in_bytes = 0, last_in_entries = 0, last_in_unknown = 0, last_out_entries = 0;
     double tp_finish_ms = 0, tp_sync_ms = 0, tp_props_ms = 0, tp_manifest_ms = 0, tp_install_ms = 0;
+    // --rr_no_pause: input files reserved at acquire but never requested (unmarked at the end) and the picker reservation id.
+    std::vector<FileMetaData*> premarked_left;
+    uint64_t res_id = 0;
   };
-  void CommitRRState(ColumnFamilyData* cfd_, RRCommitState& st);  // the commit; touches only st and DB-wide structures
+  void CommitRRStateImpl(ColumnFamilyData* cfd_, RRCommitState& st);
+  void CommitRRState(ColumnFamilyData* cfd_, RRCommitState& st);  // Impl, then drops the --rr_no_pause reservation  // the commit; touches only st and DB-wide structures
   // Slot holder, after the partial flushes are done: moves the shared per-compaction state into st and returns its commit ticket.
   uint64_t DetachRRCommitState(RRCtx* ctx, RRCommitState* st);  // also registers st->read_options' query range as in flight until RRFinishCommitTurn
   void RRCapturePendingOutputs(RRCtx* ctx);                               // slot holder, at acquire (early release only)
@@ -602,6 +606,9 @@ class DBImpl : public DB {
     std::vector<FileMetaData*> rr_marked_files_;
     std::unique_ptr<std::list<uint64_t>::iterator> rr_pending_output_;
     uint64_t rr_diag_cur_id_ = 0;
+    // --rr_no_pause: input files marked at acquire and not yet requested; the compaction picker's reservation id for this key range.
+    std::vector<FileMetaData*> premarked;
+    uint64_t res_id = 0;
     std::atomic<int> flush_outstanding{0};  // partial-flush requests of this compaction not yet finished
     std::string ext_lo, ext_hi;             // key extent reserved at acquire (query range + files it may mark)
     std::chrono::steady_clock::time_point rr_hold_start_;
@@ -613,6 +620,13 @@ class DBImpl : public DB {
     // split of the commit (ms): output Finish(), Flush+Sync+Close, input properties reads, LogAndApply, install
     double rr_tp_finish_ms_ = 0, rr_tp_sync_ms_ = 0, rr_tp_props_ms_ = 0, rr_tp_manifest_ms_ = 0, rr_tp_install_ms_ = 0;
   };
+  // --rr_no_pause. All three take the DB mutex themselves.
+  bool RRUpdateSlotExtent(RRCtx* ctx, const std::string& lo, const std::string& hi);
+  bool RRReserveInputs(RRCtx* ctx, ColumnFamilyData* cfd, const Version* v, int start_level, int end_level,
+                       const std::string& lo, const std::string& hi, const std::string& qs, const std::string& qe);
+  void RRReleaseReservation(ColumnFamilyData* cfd, std::vector<FileMetaData*>& left, uint64_t res_id);
+  uint64_t rr_res_next_ = 0;  // guarded by mutex_
+  Status RRContinueBg();  // ContinueBackgroundWork, unless --rr_no_pause (nothing was paused)
   static constexpr int kRRMaxSlots = 8;
   RRCtx rr_ctxs_[kRRMaxSlots];
   int rr_nslots_ = 1;  // --rr_slots
@@ -622,7 +636,7 @@ class DBImpl : public DB {
   std::mutex rr_slot_mutex_;
   std::condition_variable rr_slot_cv_;
   // Gate counters (monotonic) and the peak number of concurrent holders.
-  std::atomic<uint64_t> rr_attempts_{0}, rr_busy_rejects_{0}, rr_range_rejects_{0}, rr_declines_{0},
+  std::atomic<uint64_t> rr_attempts_{0}, rr_busy_rejects_{0}, rr_range_rejects_{0}, rr_reserve_fails_{0}, rr_declines_{0},
       rr_compactions_{0};
   std::atomic<int> rr_active_{0}, rr_max_active_{0};
   // B5: slot hold time (acquire to release) and policy rejects by reason

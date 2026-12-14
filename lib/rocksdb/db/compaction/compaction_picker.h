@@ -137,6 +137,23 @@ class CompactionPicker {
                                   const Slice& largest_user_key,
                                   int level) const;
 
+  // RangeReduce (--rr_no_pause): a running query-driven compaction reserves a key range for the output levels start..end, so no
+  // background compaction writes into that range of those levels until it has committed. Protected by DB mutex.
+  struct RRReservation {
+    uint64_t id;
+    std::string lo, hi;  // user keys, inclusive
+    int start_level, end_level;
+  };
+  void RegisterRRReservation(const RRReservation& r) { rr_reservations_.push_back(r); }
+  void UnregisterRRReservation(uint64_t id) {
+    for (size_t i = 0; i < rr_reservations_.size(); i++) {
+      if (rr_reservations_[i].id == id) {
+        rr_reservations_.erase(rr_reservations_.begin() + i);
+        return;
+      }
+    }
+  }
+
   // Stores the minimal range that covers all entries in inputs in
   // *smallest, *largest.
   // REQUIRES: inputs is not empty
@@ -238,6 +255,9 @@ class CompactionPicker {
   // Keeps track of all compactions that are running.
   // Protected by DB mutex
   std::unordered_set<Compaction*> compactions_in_progress_;
+
+  // Key ranges reserved by RangeReduce compactions (see RRReservation). Protected by DB mutex.
+  std::vector<RRReservation> rr_reservations_;
 
   const InternalKeyComparator* const icmp_;
 };

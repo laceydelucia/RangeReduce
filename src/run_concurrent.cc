@@ -627,7 +627,7 @@ int main(int argc, char **argv) {
   if (cm) rep << " first_mismatch=\"" << first_mm << "\"";
   rep << "\n";
   auto *impl = static_cast<DBImpl *>(db);
-  rep << "counters attempts=" << impl->rr_attempts_ << " range_rejects=" << impl->rr_range_rejects_ << " busy=" << impl->rr_busy_rejects_
+  rep << "counters attempts=" << impl->rr_attempts_ << " range_rejects=" << impl->rr_range_rejects_ << " reserve_fails=" << impl->rr_reserve_fails_ << " busy=" << impl->rr_busy_rejects_
       << " declines=" << impl->rr_declines_ << " compactions=" << impl->rr_compactions_
       << " max_active=" << impl->rr_max_active_ << "\n";
   {

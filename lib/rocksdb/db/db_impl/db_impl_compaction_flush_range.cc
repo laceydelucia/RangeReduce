@@ -17,6 +17,7 @@
 #include "options/options_helper.h"
 #include "table/sst_file_dumper.h"
 #include "db/rr_crash_point.h"
+#include <algorithm>
 #include "admission_policy.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -768,8 +769,8 @@ void DBImpl::SchedulePartialFileFlush() {
     return;
   }
   // background work should not run during partial or range file flush
-  assert(bg_work_paused_ > 0);
-  assert(bg_compaction_paused_ > 0);
+  assert(bg_work_paused_ > 0 || range_reduce::AdmissionConfig::Global().rr_no_pause);
+  assert(bg_compaction_paused_ > 0 || range_reduce::AdmissionConfig::Global().rr_no_pause);
 
   auto bg_job_limits = GetBGJobLimits();
 
@@ -851,7 +852,7 @@ void DBImpl::TryCleaningUpRangeReduce(ColumnFamilyData* cfd,
   return;
 }
 
-void DBImpl::CommitRRState(ColumnFamilyData* cfd_, RRCommitState& st) {
+void DBImpl::CommitRRStateImpl(ColumnFamilyData* cfd_, RRCommitState& st) {
   st.tp_finish_ms = st.tp_sync_ms = st.tp_props_ms = st.tp_manifest_ms = st.tp_install_ms = 0;
   using TpClock = std::chrono::steady_clock;
   const auto tp_ms = [](TpClock::time_point a, TpClock::time_point b) {
@@ -1128,12 +1129,18 @@ void DBImpl::TakecareOfLeftoverPart(RRCtx* ctx, ColumnFamilyData* cfd_) {
   ctx->rr_marked_files_.clear();
   st.read_options = ctx->rr_read_options_;
   st.error.store(ctx->range_reduce_seen_error_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  st.premarked_left = std::move(ctx->premarked);
+  ctx->premarked.clear();
+  st.res_id = ctx->res_id;
+  ctx->res_id = 0;
+  st.pending_output = std::move(ctx->rr_pending_output_);
   st.last_write_bytes = ctx->rr_last_write_bytes_;
   st.last_in_bytes = ctx->rr_last_in_bytes_;
   st.last_in_entries = ctx->rr_last_in_entries_;
   st.last_in_unknown = ctx->rr_last_in_unknown_;
   st.last_out_entries = ctx->rr_last_out_entries_;
   CommitRRState(cfd_, st);
+  RRDropPendingOutputs(st.pending_output);  // no-op unless this compaction captured them (early release or --rr_no_pause)
   ctx->rr_tp_finish_ms_ = st.tp_finish_ms;
   ctx->rr_tp_sync_ms_ = st.tp_sync_ms;
   ctx->rr_tp_props_ms_ = st.tp_props_ms;
@@ -1160,6 +1167,10 @@ uint64_t DBImpl::DetachRRCommitState(RRCtx* ctx, RRCommitState* st) {
   st->read_options = ctx->rr_read_options_;
   st->error.store(ctx->range_reduce_seen_error_.exchange(false, std::memory_order_relaxed), std::memory_order_relaxed);
   st->pending_output = std::move(ctx->rr_pending_output_);
+  st->premarked_left = std::move(ctx->premarked);
+  ctx->premarked.clear();
+  st->res_id = ctx->res_id;
+  ctx->res_id = 0;
   std::lock_guard<std::mutex> l2(rr_commit_mu_);
   ROCKS_LOG_INFO(immutable_db_options_.info_log,
                  "[rr-b] detach ticket=%" PRIu64 " commits_in_flight=%" PRIu64, rr_commit_next_,
@@ -1269,6 +1280,77 @@ void DBImpl::RRFinishCommitTurn() {
   rr_commit_cv_.notify_all();
 }
 
+void DBImpl::CommitRRState(ColumnFamilyData* cfd_, RRCommitState& st) {
+  CommitRRStateImpl(cfd_, st);
+  if (st.res_id != 0 || !st.premarked_left.empty()) {
+    RRReleaseReservation(cfd_, st.premarked_left, st.res_id);
+  }
+}
+
+Status DBImpl::RRContinueBg() {
+  return range_reduce::AdmissionConfig::Global().rr_no_pause ? Status::OK() : ContinueBackgroundWork();
+}
+
+// --rr_no_pause, slot holder: the extent was recomputed on a newer version; it must still be disjoint from every other running slot.
+bool DBImpl::RRUpdateSlotExtent(RRCtx* ctx, const std::string& lo, const std::string& hi) {
+  std::lock_guard<std::mutex> l(rr_slot_mutex_);
+  for (int i = 0; i < rr_nslots_; i++) {
+    RRCtx& c = rr_ctxs_[i];
+    if (&c != ctx && c.busy.load(std::memory_order_relaxed) && !(c.ext_lo > hi || lo > c.ext_hi)) return false;
+  }
+  ctx->ext_lo = lo;
+  ctx->ext_hi = hi;
+  return true;
+}
+
+// --rr_no_pause, slot holder: instead of pausing background work, mark the input files this compaction will rewrite (every file of the
+// decision levels that overlaps the query range) and reserve its key extent for those output levels in the compaction picker. Both happen under
+// the DB mutex against the version `v` the decision was made on; if the tree has moved on, or a running compaction (or a marked file) is in
+// the way, it fails and the query is a plain scan. Released by RRReleaseReservation when the commit is done.
+bool DBImpl::RRReserveInputs(RRCtx* ctx, ColumnFamilyData* cfd, const Version* v, int start_level, int end_level,
+                             const std::string& lo, const std::string& hi, const std::string& qs, const std::string& qe) {
+  InstrumentedMutexLock l(&mutex_);
+  if (cfd->current() != v) return false;  // a flush or compaction changed the tree since the decision
+  CompactionPicker* picker = cfd->compaction_picker();
+  for (int lvl = start_level; lvl <= end_level; lvl++) {
+    if (picker->RangeOverlapWithCompaction(lo, hi, lvl)) return false;
+  }
+  const VersionStorageInfo* vsi = v->storage_info();
+  const Comparator* ucmp = cfd->internal_comparator().user_comparator();
+  std::vector<FileMetaData*> pm;
+  for (int lvl = start_level; lvl <= end_level && lvl < vsi->num_levels(); lvl++) {
+    for (FileMetaData* f : vsi->LevelFiles(lvl)) {
+      if (ucmp->CompareWithoutTimestamp(f->smallest.user_key(), Slice(qe)) > 0 ||
+          ucmp->CompareWithoutTimestamp(f->largest.user_key(), Slice(qs)) < 0) {
+        continue;
+      }
+      if (f->being_compacted) return false;  // a background compaction already owns an input
+      pm.push_back(f);
+    }
+  }
+  for (FileMetaData* f : pm) f->being_compacted = true;
+  ctx->premarked = std::move(pm);
+  ctx->res_id = ++rr_res_next_;
+  CompactionPicker::RRReservation r;
+  r.id = ctx->res_id;
+  r.lo = lo;
+  r.hi = hi;
+  r.start_level = start_level;
+  r.end_level = end_level;
+  picker->RegisterRRReservation(r);
+  return true;
+}
+
+// Commit (or discard) is over: unmark inputs that were reserved but never requested, drop the picker reservation, and let the background
+// work that was held off by it run.
+void DBImpl::RRReleaseReservation(ColumnFamilyData* cfd, std::vector<FileMetaData*>& left, uint64_t res_id) {
+  InstrumentedMutexLock l(&mutex_);
+  for (FileMetaData* f : left) f->being_compacted = false;
+  left.clear();
+  if (res_id != 0) cfd->compaction_picker()->UnregisterRRReservation(res_id);
+  MaybeScheduleFlushOrCompaction();
+}
+
 void DBImpl::ForegroundPartialFlush(RRCtx* ctx, ColumnFamilyData* cfd,
                                     FileMetaData* file_meta, int level) {
   ROCKS_LOG_INFO(
@@ -1341,15 +1423,31 @@ void DBImpl::AddPartialFileFlushRequest(RRCtx* ctx, RQueryFileOverlap overlap_ty
   if (ctx == nullptr) {
     return;  // not a RangeReduce compaction
   }
-  if (file_meta->being_compacted) {
-    return;
-  }
-  file_meta->being_compacted = true;
+  if (range_reduce::AdmissionConfig::Global().rr_no_pause) {
+    // The inputs were marked (under the DB mutex) when the slot was taken; here a requested file must be one of them.
+    if (level != -1 && (level < ctx->decision_cell_.start_level_ || level > ctx->decision_cell_.end_level_)) {
+      return;
+    }
+    auto it = std::find(ctx->premarked.begin(), ctx->premarked.end(), file_meta);
+    if (it == ctx->premarked.end()) {
+      ROCKS_LOG_ERROR(immutable_db_options_.info_log,
+                      "[rr-np] partial flush requested for file #%" PRIu64 " that was not reserved at acquire: discarding this compaction",
+                      file_meta->fd.GetNumber());
+      ctx->range_reduce_seen_error_.store(true, std::memory_order_relaxed);
+      return;
+    }
+    ctx->premarked.erase(it);
+  } else {
+    if (file_meta->being_compacted) {
+      return;
+    }
+    file_meta->being_compacted = true;
 
-  if (level != -1 && (level < ctx->decision_cell_.start_level_ ||
-                      level > ctx->decision_cell_.end_level_)) {
-    file_meta->being_compacted = false;
-    return;
+    if (level != -1 && (level < ctx->decision_cell_.start_level_ ||
+                        level > ctx->decision_cell_.end_level_)) {
+      file_meta->being_compacted = false;
+      return;
+    }
   }
   ctx->rr_marked_files_.push_back(file_meta);  // only files that stay marked
 

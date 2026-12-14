@@ -116,6 +116,7 @@ static void Child(const std::string& path, const char* point, int ready_fd,
     setenv("RR_CRASH_SKIP", std::to_string(seed % 10).c_str(), 1);
   }
   if (getenv("RR_ASYNC_TAIL")) range_reduce::AdmissionConfig::Global().rr_async_tail = true;  // version A
+  if (getenv("RR_NO_PAUSE")) range_reduce::AdmissionConfig::Global().rr_no_pause = true;
   if (getenv("RR_SLOTS")) range_reduce::AdmissionConfig::Global().rr_slots = atoi(getenv("RR_SLOTS"));
   if (getenv("RR_UNLOCKED_SYNC")) range_reduce::AdmissionConfig::Global().rr_unlocked_sync = true;  // sync outside the DB mutex
   if (getenv("RR_EARLY_RELEASE")) {  // version B

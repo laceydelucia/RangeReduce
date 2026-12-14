@@ -39,6 +39,10 @@ class ArenaWrappedDBIter : public Iterator {
   ~ArenaWrappedDBIter() override {
     if (holds_rr_slot_) {  // destroyed mid-query: do not leak the slot
       ResumeBackgroundWork();
+      if (rr_ctx_->res_id != 0 || !rr_ctx_->premarked.empty()) {  // --rr_no_pause: give back the reserved inputs and range
+        db_impl_->RRReleaseReservation(cfd_, rr_ctx_->premarked, rr_ctx_->res_id);
+        rr_ctx_->res_id = 0;
+      }
       db_impl_->ReleaseRRSlot(rr_ctx_);
     }
     if (db_iter_ != nullptr) {

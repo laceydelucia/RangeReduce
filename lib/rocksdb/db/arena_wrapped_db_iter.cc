@@ -300,7 +300,7 @@ void ArenaWrappedDBIter::ResumeBackgroundWork() {
     rr_ctx_->rr_read_options_ = read_options_;
   }
   read_options_.rr_ctx = nullptr;
-  db_impl_->ContinueBackgroundWork();
+  db_impl_->RRContinueBg();
 }
 
 // Every file of the decision levels that overlaps the query range may be marked and rewritten by this compaction, so its extent is
@@ -411,7 +411,7 @@ Status ArenaWrappedDBIter::Reset(uint64_t& total_keys_read, bool& did_run_RR) {
         db->RRDropPendingOutputs(st.pending_output);
         // Background work stays paused until the commit is done: the output's key range is not protected by the input
         // files' being_compacted marks, so a background compaction could otherwise write into it.
-        db->ContinueBackgroundWork();
+        db->RRContinueBg();
         tr.resume_ms = ms();
         tr.commit_ms = ms();  // from acquire, so it includes the time after the release
         tr.tp_finish_ms = st.tp_finish_ms;
@@ -462,7 +462,7 @@ Status ArenaWrappedDBIter::Reset(uint64_t& total_keys_read, bool& did_run_RR) {
       ctx->was_decision_true = false;
       ctx->rq_done.store(false);
       ctx->rr_read_options_ = cleared;
-      db->ContinueBackgroundWork();
+      db->RRContinueBg();
       tr.resume_ms = ms();
       db->ReleaseRRSlot(ctx);
       db->RRDiagEnd(dgid);
@@ -686,14 +686,35 @@ Status ArenaWrappedDBIter::Refresh(const std::string& start_key,
   read_options_.rr_ctx = ctx;  // iterators built from these options find this compaction's state through it
   ctx->rr_read_options_ = read_options_;
   // Version B: keep this compaction's output file numbers out of obsolete-file scans until its commit is done.
-  if (range_reduce::AdmissionConfig::Global().rr_early_release) db_impl_->RRCapturePendingOutputs(ctx);
+  const bool no_pause = range_reduce::AdmissionConfig::Global().rr_no_pause;
+  if (range_reduce::AdmissionConfig::Global().rr_early_release || no_pause) db_impl_->RRCapturePendingOutputs(ctx);
 
-  auto pause_status = db_impl_->PauseBackgroundWork();
-  last_rr_trace_.pause_ms = std::chrono::duration<double, std::milli>(
-                                std::chrono::steady_clock::now() - ctx->rr_hold_start_)
-                                .count();  // background work paused and drained
+  // Default: pause background work for the whole compaction. --rr_no_pause: decide again on the current version, then mark the inputs and reserve
+  // the key range in the compaction picker under the DB mutex (retrying a few times if a flush or compaction changed the tree meanwhile).
+  Status pause_status;
+  if (!no_pause) {
+    pause_status = db_impl_->PauseBackgroundWork();
+  }
   bool proceed = pause_status.ok();
-  if (proceed && cfd_->GetSuperVersionNumber() != sv_number) {
+  if (no_pause) {
+    proceed = false;
+    for (int attempt = 0; attempt < 4 && !proceed; attempt++) {
+      SuperVersion* sv = cfd_->GetReferencedSuperVersion(db_impl_);
+      uint64_t ec = 0;
+      const bool q = CanPerformRangeQueryCompaction(sv->current, ec, min_entries_shld_be_read_per_lvl);
+      bool ok = false;
+      if (q) {
+        ComputeRRExtent(sv->current);
+        ok = db_impl_->RRUpdateSlotExtent(ctx, ext_lo_, ext_hi_) &&
+             db_impl_->RRReserveInputs(ctx, cfd_, sv->current, local_cell_.GetStartLevel(), local_cell_.GetEndLevel(), ext_lo_,
+                                       ext_hi_, start_key, end_key);
+      }
+      db_impl_->ReturnAndCleanupSuperVersion(cfd_, sv);
+      if (!q) break;  // the tree no longer qualifies
+      proceed = ok;
+      if (!ok) db_impl_->rr_reserve_fails_++;
+    }
+  } else if (proceed && cfd_->GetSuperVersionNumber() != sv_number) {
     // The tree changed while waiting for the slot or for background work to
     // drain: decide again on the (now stable) current version.
     SuperVersion* sv = cfd_->GetReferencedSuperVersion(db_impl_);
@@ -701,6 +722,9 @@ Status ArenaWrappedDBIter::Refresh(const std::string& start_key,
         sv->current, entries_count, min_entries_shld_be_read_per_lvl);
     db_impl_->ReturnAndCleanupSuperVersion(cfd_, sv);
   }
+  last_rr_trace_.pause_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - ctx->rr_hold_start_)
+                                .count();  // background work paused and drained (--rr_no_pause: inputs marked and range reserved)
   if (!proceed) {
     ResumeBackgroundWork();
     db_impl_->RRDropPendingOutputs(ctx->rr_pending_output_);
