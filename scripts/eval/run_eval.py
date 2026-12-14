@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""E1/E3/E4/E5 runner.
+"""E0/E1/E3/E4/E5 runner.
 
-  run_eval.py OUT --suite e1|e3|e4|e5|e4lat [--scale 8|4] [--keys N]
+  run_eval.py OUT --suite e0|e1|e3|e4|e5|e4lat [--scale 8|4] [--keys N]
               [--queries N] [--jobs N]
 
 --scale is the shrink factor from the paper's setup: 8 (default) is 250K keys
@@ -37,12 +37,12 @@ import gen_workload
 def grid(args):
     """name -> generator flags."""
     out = {}
-    for ow in (100, 1, 0.01):
+    for ow in (100, 10, 0.01):
         for rec in ("uniform", "every100", "hotset"):
             for churn in ("uniform", "hot"):
                 out[f"ow{ow}_{rec}_{churn}"] = ["--ow-per-query", str(ow), "--recurrence", rec, "--churn", churn]
     for sel in (0.001, 0.01):
-        for base in ("ow100_hotset_hot", "ow1_uniform_uniform", "ow0.01_hotset_uniform"):
+        for base in ("ow100_hotset_hot", "ow10_uniform_uniform", "ow0.01_hotset_uniform"):
             out[f"{base}_sel{sel}"] = out[base] + ["--selectivity", str(sel)]
     out["phase_shift"] = ["--phase-shift", "--recurrence", "hotset"]
     out["phase_shift_uniform"] = ["--phase-shift", "--recurrence", "uniform"]  # held out
@@ -68,9 +68,16 @@ def plan(args):
     if args.suite == "e4lat":
         pols = [*E4_PULL, *E4_RUN]
         return g, [(w, p, [], 3) for w in LATENCY_SUBSET for p in pols]
+    if args.suite == "e0":
+        return g, [(w, p, [], 1) for w in PILOT for p in ("rocksdb", "rho_1_T", "cb_full")]
+    if args.suite == "e4f":  # seeds 2-4 (rep 1-3); seed 1 chose the oracle
+        return g, [(w, p, [], 3) for w in g for p in ["rocksdb", "merge_bottom", "rho_1_T", "oracle",
+                                                          "adaptive_rho", "cb_reads", "cb_full"]]
+    if args.suite == "e4pilot":  # step e: pilots, seeds 2-4, cb against the best fixed rho
+        return g, [(w, p, [], 3) for w in PILOT for p in ("rocksdb", "oracle", "cb_full")]
     if args.suite == "e1":
         pols = ["rocksdb", *common.RHOS]
-        return g, [("ow1_uniform_uniform", p, [], reps) for p in pols]
+        return g, [("ow10_uniform_uniform", p, [], reps) for p in pols]
     if args.suite == "e3":
         return g, [(w, p, [], 1) for w in g for p in E3_POLICIES]
     if args.suite == "e4":
@@ -84,7 +91,7 @@ def plan(args):
     for b in (256, 4096):
         variants[f"B{b}"] = ["--rr_buckets", str(b)]
     variants["no_avoided"] = ["--rr_avoided_term", "0"]
-    variants["c_run0"] = ["--rr_c_run", "0"]
+    variants["saved_as_modeled"] = ["--rr_saved_mult", "1"]  # base = Saved corrected (8.5)
     variants["prior_only"] = ["--rr_prior_only", "1"]
     for wl in ("ow0.01_hotset_uniform", "ow100_uniform_uniform", "phase_shift"):
         for name, flags in variants.items():
@@ -119,6 +126,13 @@ def run_one(job):
     gen_workload.main(gen_flags)
     common.run_binary(wd, flags, engine)
     common.check_reads(wd, rocksdb=flags[:2] == ["--rq", "0"])  # a failed check fails the run
+    errors = []
+    for name in os.listdir("db"):
+        if name.startswith("LOG"):
+            with open(os.path.join("db", name), errors="replace") as f:
+                errors += [line.strip() for line in f if "[ERROR]" in line]
+    if errors:  # fails the run and keeps its db for inspection
+        raise RuntimeError("\n".join([f"{wd}: {len(errors)} [ERROR] lines in db/LOG*", *errors]))
     q = common.read_csv("range_queries.csv")
     lat = sorted(int(r["RQ Total Time"]) for r in q)
     levels = {}
@@ -164,12 +178,13 @@ def append(path, row):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("out")
-    p.add_argument("--suite", choices=["e1", "e3", "e4", "e5", "e4lat"], required=True)
+    p.add_argument("--suite", choices=["e0", "e1", "e4f", "e4pilot", "e3", "e4", "e5", "e4lat"], required=True)
     p.add_argument("--scale", type=int, choices=sorted(SCALES), default=8)
     p.add_argument("--keys", type=int, help="default: set by --scale")
     p.add_argument("--queries", type=int, help=f"all workloads; default {QUERIES}, see --scale")
     p.add_argument("--jobs", type=int, default=max(1, os.cpu_count() // 2))
     p.add_argument("--only", help="substring filter on workload names")
+    p.add_argument("--policies", help="comma-separated policy names to run (default all)")
     p.add_argument("--dry-run", action="store_true")
     args = p.parse_args()
     args.keys = args.keys or SCALES[args.scale][0]
@@ -177,6 +192,8 @@ def main():
 
     g, runs = plan(args)
     runs = [r for r in runs if not args.only or args.only in r[0]]
+    if args.policies:
+        runs = [r for r in runs if r[1].split(":")[0] in args.policies.split(",")]
     if args.dry_run:
         rows = sum(r[3] for r in runs)
         # Rows with the same key share one run; E4's pulled rows reuse E3's.
@@ -227,7 +244,8 @@ def main():
 
     jobs, wanted = {}, []
     for workload, policy, extra, reps in runs:
-        for rep in range(reps):
+        fresh = args.suite in ("e4f", "e4pilot")  # seeds 2-4; seed 1 chose the oracle
+        for rep in range(1 if fresh else 0, reps + fresh):
             queries = query_count(workload, args.scale, args.queries)
             if (workload, policy, rep, args.keys, queries) in done:
                 continue

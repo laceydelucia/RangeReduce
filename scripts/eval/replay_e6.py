@@ -19,6 +19,8 @@ default breakeven.csv; definitions in DESIGN_NOTES.md). For E7, run this on the
 two hot-set workloads.
 """
 import argparse
+import json
+import math
 import os
 import random
 import shutil
@@ -43,7 +45,9 @@ BREAKEVEN_COLUMNS = ("workdir,op,ops,predicted_full_no_crun,predicted_reads_no_c
                      "predicted_full,predicted_reads,k_full,count_full,censored_full,"
                      "k_reads,count_reads,censored_reads,k_seen,count_seen,"
                      "saving_per_query,saved_no_crun,removed_runs,cut_short")
-EARLY_REPEATS = 10  # overlapping queries used to compare savings with Saved
+SAVED_COVERAGE = 3.0  # coverage-weighted queries in the Saved check
+LOGGED_REPEATS = 10  # overlapping queries logged one by one, to show the decay
+MATCH_BAND = (0.8, 1.25)
 
 
 def predicted_breakeven(row, cand):
@@ -89,43 +93,79 @@ def measured_breakeven(none, merge, n_ops):
     return dict(full=found.get("full"), reads=found.get("reads"), seen=(k, count))
 
 
+def repeats(none, merge, n_ops):
+    """(coverage, bytes saved, sorted runs removed) per later overlapping query."""
+    return [(cover, int(a["SST Bytes Read"]) - int(b["SST Bytes Read"]),
+             int(a["Sorted Runs"]) - int(b["Sorted Runs"]))
+            for a, b, cover in paired(none, merge, n_ops) if cover]
+
+
 def early_savings(none, merge, n_ops):
     """(bytes saved per full-coverage query, sorted runs removed) over the first
-    EARLY_REPEATS overlapping queries, before churn erodes much; None if none."""
-    saved = cover_sum = runs = 0.0
-    used = 0
-    for a, b, cover in paired(none, merge, n_ops):
-        if cover and used < EARLY_REPEATS:
-            used += 1
-            cover_sum += cover
-            saved += int(a["SST Bytes Read"]) - int(b["SST Bytes Read"])
-            runs += cover * (int(a["Sorted Runs"]) - int(b["Sorted Runs"]))
-    return (saved / cover_sum, runs / cover_sum) if used else None
+    SAVED_COVERAGE coverage-weighted queries; None if there are fewer."""
+    left, saved, runs = SAVED_COVERAGE, 0.0, 0.0
+    for cover, bytes_saved, removed in repeats(none, merge, n_ops):
+        used = min(cover, left)
+        saved += bytes_saved * used / cover
+        runs += removed * used
+        left -= used
+        if left <= 1e-9:
+            return saved / SAVED_COVERAGE, runs / SAVED_COVERAGE
+    return None
 
 
 def c_run_verdict(points):
-    """points: (measured saving, Saved without c_run, removed runs)."""
-    def ratio(v):
-        return sum(x[0] for x in v) / sum(x[1] for x in v)
-
-    if not points or sum(x[1] for x in points) <= 0:
+    """points: (workload, measured saving, Saved without c_run, removed runs).
+    The bootstrap is stratified: points are resampled within each workload."""
+    clusters = {}
+    for x in points:
+        clusters.setdefault(x[0], []).append(x[1:])
+    total = sum(x[2] for x in points)
+    if total <= 0:
         return "c_run: no data"
-    rng = random.Random(0)
-    boot = sorted(ratio([rng.choice(points) for _ in points]) for _ in range(2000)
-                  ) if all(x[1] > 0 for x in points) else [ratio(points)]
+    ratio = sum(x[1] for x in points) / total
+    head = f"c_run: measured / Saved without c_run = {ratio:.2f}"
+    unresolved = ": inconclusive. Set c_run = 0 and report it as unresolved."
+    def log_ratio(sample):
+        measured = sum(x[0] for c in sample for x in c)
+        saved = sum(x[1] for c in sample for x in c)
+        if saved <= 0:
+            return math.inf
+        return math.log(measured / saved) if measured > 0 else -math.inf
+
+    rng, groups = random.Random(0), list(clusters.values())
+    boot = sorted(log_ratio([[rng.choice(g) for _ in g] for g in groups]) for _ in range(10000))
     lo, hi = boot[int(0.025 * (len(boot) - 1))], boot[int(0.975 * (len(boot) - 1))]
-    head = (f"c_run: measured / Saved without c_run = {ratio(points):.2f} "
-            f"(95% {lo:.2f}-{hi:.2f}, {len(points)} merges): ")
-    if lo <= 1 <= hi:
-        return head + "they match. Set c_run = 0 for the byte objective and drop that ablation."
-    if hi < 1:
-        return head + "measured is SMALLER, which the decision rule does not cover."
-    runs = sum(x[2] for x in points)
+    head += (f" (95% {math.exp(lo):.2f}-{math.exp(hi):.2f}, {len(points)} merges, "
+             f"{len(clusters)} workloads)")
+    if math.log(MATCH_BAND[0]) <= lo and hi <= math.log(MATCH_BAND[1]):
+        return head + ": match. Set c_run = 0."
+    if hi < 0:
+        return head + (": mismatch, measured is SMALLER: Saved overestimates (check o_hat against the "
+                       "observed obsolete fractions). Set c_run = 0.")
+    if lo <= 0:
+        return head + unresolved
+    runs = sum(x[3] for x in points)
     if runs <= 0:
-        return head + "measured is larger, but no sorted runs were removed to fit against."
-    excess = sum(x[0] - x[1] for x in points)
-    return head + (f"measured is larger. Fit c_run = {excess / runs:.0f} bytes per removed run "
-                   "and make the with-c_run columns primary.")
+        return head + ": mismatch, measured is larger, but no sorted runs were removed to fit against."
+    excess = sum(x[1] - x[2] for x in points)
+    return head + f": mismatch, measured is larger. Fit c_run = {excess / runs:.0f} bytes per removed run."
+
+
+def workload_report(points, dropped):
+    """One line per workload: measured / Saved, and predicted / actually dropped
+    obsolete entries of the same merges. dropped: (workload, predicted, actual)."""
+    out = []
+    for name in sorted({x[0] for x in dropped}):
+        v = [x for x in points if x[0] == name]
+        saved = sum(x[2] for x in v)
+        ratio = f"{sum(x[1] for x in v) / saved:.2f}" if saved > 0 else "n/a"
+        d = [x for x in dropped if x[0] == name]
+        actual = sum(x[2] for x in d)
+        obs = f"{sum(x[1] for x in d) / actual:.2f}" if actual > 0 else "n/a"
+        out.append(f"  {name}: measured / Saved {ratio} ({len(v)} of {len(d)} merges); "
+                   f"predicted / dropped obsolete entries {obs}")
+    return "\n".join(out)
 
 
 def median_censored(values):
@@ -157,7 +197,8 @@ def spearman(a, b):
     return num / den if den else float("nan")
 
 
-def replay(wd, engine, samples, ops, noise_frac, data, short, even, even_file, full_windows):
+def replay(wd, engine, samples, ops, noise_frac, data, short, even, even_file, full_windows,
+           savings, dropped, decay_file):
     base = common.POLICIES["cb_full"] + ["--rr_settle", "1"]
     workload = os.path.join(wd, "workload.txt")
     full = os.path.join(wd, "workload.full.txt")
@@ -175,6 +216,9 @@ def replay(wd, engine, samples, ops, noise_frac, data, short, even, even_file, f
         common.run_binary(wd, base + extra, engine)
         return common.read_csv(os.path.join(wd, "range_queries.csv"))
 
+    with open(os.path.join(wd, "workload.json")) as f:
+        spec = " ".join(f"{k}={v}" for k, v in sorted(json.load(f).items())
+                        if k not in ("seed", "phase_end_ops", "entry"))
     saved = os.path.join(wd, "saveddb")
     shutil.rmtree(saved, ignore_errors=True)
     pick = os.path.join(wd, "pick.csv")
@@ -217,12 +261,21 @@ def replay(wd, engine, samples, ops, noise_frac, data, short, even, even_file, f
             m = measured_breakeven(runs["none"], runs["cb"], n)
             early = early_savings(runs["none"], runs["cb"], n)
             saved_obs = float(cand["Obsolete Entries"]) * float(r["Entry Bytes"])
+            if early:
+                savings[n].append((spec, early[0], saved_obs, early[1]))
+            if n == max(ops):
+                first = runs["cb"][0]
+                dropped.append((spec, float(cand["Obsolete Entries"]),
+                                int(first["Input Entries"]) - int(first["Output Entries"])))
+                later = repeats(runs["none"], runs["cb"], n)[:LOGGED_REPEATS]
+                for i, (cover, bytes_saved, removed) in enumerate(later, 1):
+                    print(wd, op, i, f"{cover:.3f}", bytes_saved, removed, f"{saved_obs:.0f}",
+                          sep=",", file=decay_file, flush=True)
             # The N comparison uses only points with the longest window in full.
             if op + max(ops) <= len(lines):
                 even[n].append(dict(
                     full=(predicted[2], predicted[0], m["full"]),
-                    reads=(predicted[3], predicted[1], m["reads"]),
-                    saving=(early[0], saved_obs, early[1]) if early else None))
+                    reads=(predicted[3], predicted[1], m["reads"])))
             cells = [f"{x:.3f}" for x in (predicted[2], predicted[3], predicted[0], predicted[1])]
             for pair in PAIRS:
                 cells += (["", "", "1"] if m[pair] is None
@@ -252,11 +305,15 @@ def main():
     short = {n: 0 for n in a.ops}
     share, extra = divmod(a.samples, len(a.workdirs))
     even = {n: [] for n in a.ops}
-    with open(a.breakeven, "w") as even_file:
+    savings = {n: [] for n in a.ops}
+    dropped = []
+    decay = os.path.splitext(a.breakeven)[0] + "_decay.csv"
+    with open(a.breakeven, "w") as even_file, open(decay, "w") as decay_file:
         print(BREAKEVEN_COLUMNS, file=even_file)
+        print("workdir,op,repeat,coverage,bytes_saved,removed_runs,saved_no_crun", file=decay_file)
         for k, wd in enumerate(a.workdirs):
             replay(os.path.abspath(wd), engine, share + (k < extra), a.ops, a.noise_frac, data, short,
-                   even, even_file, a.full_windows)
+                   even, even_file, a.full_windows, savings, dropped, decay_file)
     for n, v in even.items():
         excluded = len(data[n]) - len(v)
         if excluded:
@@ -269,8 +326,8 @@ def main():
                              if label == "k" else "")
                 print(f"N={n} break-even, {pair}, {label}: {values.count(None)}/{len(v)} censored; "
                       f"median {predicted}measured {median_censored(values)}")
-    if even[max(a.ops)]:
-        print(c_run_verdict([x["saving"] for x in even[max(a.ops)] if x["saving"]]))
+    print(c_run_verdict(savings[max(a.ops)]))
+    print(workload_report(savings[max(a.ops)], dropped))
     for n, v in data.items():
         if not v:
             continue

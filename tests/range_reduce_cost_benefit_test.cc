@@ -49,6 +49,13 @@ static void TestTermsOnHandBuiltInput() {
   assert(all.obsolete_entries == 8);            // min(.25*32, 32-20)
   assert(all.write_bytes == (32 - 8) * 10 + 100);  // output, plus boundary
   assert(all.saved_bytes == 8 * 10 + 7 * 2);
+  {  // the multiplier scales Obs * E only: not c_run, not Write
+    ScoreParams m = p;
+    m.saved_multiplier = 8.5;
+    const IntervalScore a = ScoreIntervals({4, 8, 20}, {100, 0, 0}, m)[1];
+    assert(a.saved_bytes == 8.5 * 8 * 10 + 7 * 2);
+    assert(a.write_bytes == all.write_bytes && a.avoided_bytes == all.avoided_bytes);
+  }
   assert(all.avoided_bytes == (2 + 0.5 * 3) * 10 * (4 * 2 + 8 * 1));
   assert(all.net_benefit == 2 * 0.5 * 94 - 0.5 * 340 + 560);
   for (const auto& x : s) assert(x.end_level > x.start_level);

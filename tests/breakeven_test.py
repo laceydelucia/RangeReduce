@@ -8,7 +8,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../scripts/eval"))
 from replay_e6 import (c_run_verdict, early_savings, measured_breakeven,  # noqa: E402
-                       median_censored, predicted_breakeven)
+                       median_censored, predicted_breakeven, workload_report)
 
 
 def row(op, lo, hi, read, written=0, compact_read=0, compact_write=0, runs=1):
@@ -32,12 +32,29 @@ assert measured_breakeven(none, merge, 1000)["reads"] is None  # censored
 assert measured_breakeven(none, merge, 1000)["full"] == (1.5, 2)
 assert measured_breakeven(none, merge, 15) == dict(full=None, reads=None, seen=(1.0, 1))
 
-# savings 3000 and 1500 over coverage 1.5; two runs removed on the first only
-assert early_savings(none, merge, 10000) == (3000.0, 2.0 / 1.5)
+# coverage after the merge is only 1.5: too few for the Saved check
+assert early_savings(none, merge, 10000) is None
+# coverages 1, 1, 0.5, 1: the first 3 are two full queries, the half one and
+# half of the last
+q = [row(100, 0, 100, 0), row(101, 0, 100, 0), row(102, 0, 100, 0), row(103, 50, 150, 0), row(104, 0, 100, 0)]
+slow = [row(100, 0, 100, 0), row(101, 0, 100, 600, runs=2), row(102, 0, 100, 600, runs=2),
+        row(103, 50, 150, 300, runs=2), row(104, 0, 100, 600, runs=2)]
+assert early_savings(slow, q, 10000) == (600.0, 1.0)
 
-assert "match" in c_run_verdict([(90, 100, 1), (110, 100, 1)] * 10)
-assert "c_run = 200 bytes" in c_run_verdict([(500, 100, 2)] * 5)
-assert "SMALLER" in c_run_verdict([(50, 100, 1)] * 5)
+
+def points(*per_workload):
+    return [(w, m, 100, 1) for w, m in enumerate(per_workload) for _ in range(5)]
+
+
+assert ": match" in c_run_verdict(points(90, 110, 100))
+assert "c_run = 400 bytes" in c_run_verdict(points(500, 500))
+assert "SMALLER" in c_run_verdict(points(50, 50))
+# workloads that disagree do not widen a stratified interval; points that
+# disagree within a workload do
+assert "c_run = 30 bytes" in c_run_verdict(points(60, 200))
+assert "inconclusive" in c_run_verdict([(0, m, 100, 1) for m in (20, 300) * 3])
+assert "n/a" not in workload_report(points(90), [(0, 10, 20)])
+assert "dropped obsolete entries 0.50" in workload_report(points(90), [(0, 10, 20)])
 
 cand = {"Write Bytes": "9000", "Avoided Bytes": "1000", "Saved Bytes": "4000", "Obsolete Entries": "20"}
 assert predicted_breakeven({"Entry Bytes": "100"}, cand) == [2.0, 2.25, 4.0, 4.5]

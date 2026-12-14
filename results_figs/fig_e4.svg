@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="694" font-family="sans-serif" font-size="12">
+<text x="10" y="20" font-size="14">E4: cb_full minus best fixed rho (blue) and minus rho = 1/T (orange), points of objective vs RocksDB; negative = cost-benefit better</text>
+<line x1="321.0" y1="40" x2="321.0" y2="664" stroke="#ddd"/><text x="315.0" y="680">-2</text>
+<line x1="443.0" y1="40" x2="443.0" y2="664" stroke="#ddd"/><text x="437.0" y="680">-1</text>
+<line x1="565.0" y1="40" x2="565.0" y2="664" stroke="#444"/><text x="559.0" y="680">0</text>
+<line x1="687.0" y1="40" x2="687.0" y2="664" stroke="#ddd"/><text x="681.0" y="680">1</text>
+<line x1="809.0" y1="40" x2="809.0" y2="664" stroke="#ddd"/><text x="803.0" y="680">2</text>
+<text x="10" y="56">phase_shift_uniform</text>
+<circle cx="787.7549054227991" cy="52" r="5" fill="#1f77b4"/><circle cx="610.2826993959686" cy="52" r="5" fill="none" stroke="#e8710a" stroke-width="2"/>
+<text x="10" y="78">ow100_uniform_hot</text>
+<circle cx="767.9446477185429" cy="74" r="5" fill="#1f77b4"/><circle cx="499.83566884870226" cy="74" r="5" fill="none" stroke="#e8710a" stroke-width="2"/>
+<text x="10" y="100">ow100_hotset_hot (pilot)</text>
+<circle cx="758.0629979763182" cy="96" r="5" fill="#1f77b4"/><circle cx="678.4295383392828" cy="96" r="5" fill="none" stroke="#e8710a" stroke-width="2"/>
+<text x="10" y="122">ow100_hotset_hot_sel0.01</text>
+<circle cx="746.8934397664494" cy="118" r="5" fill="#1f77b4"/><circle cx="723.9880567199849" cy="118" r="5" fill="none" stroke="#e8710a" stroke-width="2"/>
+<text x="10" y="144">ow100_hotset_hot_sel0.001</text>
+<circle cx="736.4353421469636" cy="140" r="5" fill="#1f77b4"/><circle cx="414.00738288554885" cy="140" r="5" fill="none" stroke="#e8710a" stroke-width="2"/>
+<text x="10" y="166">ow100_uniform_uniform (pilot)</text>
+<circle cx="701.2119740958524" cy="162" r="5" fill="#1f77b4"/><circle cx="265.24962327912823" cy="162" r="5" fill="none" stroke="#e8710a" stroke-width="2"/>
+<text x="10" y="188">ow100_hotset_uniform</text>
+<circle cx="657.4801233505797" cy="184" r="5" fill="#1f77b4"/><circle cx="362.95856116705556" cy="184" r="5" fill="none" stroke="#e8710a" stroke-width="2"/>
+<text x="10" y="210">ow0.01_hotset_uniform_sel0.001</text>
+<circle cx="635.0847431060631" cy="206" r="5" fill="#1f77b4"/><circle cx="685.9178993169742" cy="206" r="5" fill="none" stroke="#e8710a" stroke-width="2"/>
+<text x="10" y="232">phase_shift (pilot)</text>
+<circle cx="620.4543750587854" cy="228" r="5" fill="#1f77b4"/><circle cx="554.9751416613176" cy="228" r="5" fill="none" stroke="#e8710a" stroke-width="2"/>
+<text x="10" y="254">ow0.01_uniform_uniform</text>
+<circle cx="594.8827399432537" cy="250" r="5" fill="#1f77b4"/><circle cx="586.0554359585458" cy="250" r="5" fill="none" stroke="#e8710a" stroke-width="2"/>
+<text x="10" y="276">insert_heavy</text>
+<circle cx="591.0301260720385" cy="272" r="5" fill="#1f77b4"/><circle cx="578.4237107058855" cy="272" r="5" fill="none" stroke="#e8710a" stroke-width="2"/>
+<text x="10" y="298">ow10_uniform_uniform_sel0.01</text>
+<circle cx="583.7900969422377" cy="294" r="5" fill="#1f77b4"/><circle cx="583.1463708340867" cy="294" r="5" fill="none" stroke="#e8710a" stroke-width="2"/>
+<text x="10" y="320">ow0.01_uniform_hot</text>
+<circle cx="582.42832201877" cy="316" r="5" fill="#1f77b4"/><circle cx="575.0302287274612" cy="316" r="5" fill="none" stroke="#e8710a" stroke-width="2"/>
+<text x="10" y="342">ow0.01_hotset_hot</text>
+<circle cx="579.0072905395847" cy="338" r="5" fill="#1f77b4"/><circle cx="518.3607813388699" cy="338" r="5" fill="none" stroke="#e8710a" stroke-width="2"/>
+<text x="10" y="364">ow0.01_hotset_uniform_sel0.01</text>
+<circle cx="569.5554971582832" cy="360" r="5" fill="#1f77b4"/><circle cx="442.92335108038213" cy="360" r="5" fill="none" stroke="#e8710a" stroke-width="2"/>
+<text x="10" y="386">ow10_hotset_uniform (pilot)</text>
+<circle cx="562.3389256583827" cy="382" r="5" fill="#1f77b4"/><circle cx="517.1816093764406" cy="382" r="5" fill="none" stroke="#e8710a" stroke-width="2"/>
+<text x="10" y="408">ow0.01_every100_uniform</text>
+<circle cx="560.0646686221187" cy="404" r="5" fill="#1f77b4"/><circle cx="593.1973928989323" cy="404" r="5" fill="none" stroke="#e8710a" stroke-width="2"/>
+<text x="10" y="430">ow100_every100_hot</text>
+<circle cx="559.1167538919633" cy="426" r="5" fill="#1f77b4"/><circle cx="443.4271381800572" cy="426" r="5" fill="none" stroke="#e8710a" stroke-width="2"/>
+<text x="10" y="452">ow0.01_hotset_uniform (pilot)</text>
+<circle cx="554.5938507948223" cy="448" r="5" fill="#1f77b4"/><circle cx="554.5938507948223" cy="448" r="5" fill="none" stroke="#e8710a" stroke-width="2"/>
+<text x="10" y="474">ow10_uniform_hot</text>
+<circle cx="552.3518350180527" cy="470" r="5" fill="#1f77b4"/><circle cx="552.3518350180527" cy="470" r="5" fill="none" stroke="#e8710a" stroke-width="2"/>
+<text x="10" y="496">ow10_uniform_uniform (pilot)</text>
+<circle cx="546.5544366189282" cy="492" r="5" fill="#1f77b4"/><circle cx="524.801762327175" cy="492" r="5" fill="none" stroke="#e8710a" stroke-width="2"/>
+<text x="10" y="518">ow10_every100_hot</text>
+<circle cx="544.0012858430925" cy="514" r="5" fill="#1f77b4"/><circle cx="544.0012858430925" cy="514" r="5" fill="none" stroke="#e8710a" stroke-width="2"/>
+<text x="10" y="540">ow10_every100_uniform</text>
+<circle cx="529.7234231714003" cy="536" r="5" fill="#1f77b4"/><circle cx="512.0613743079512" cy="536" r="5" fill="none" stroke="#e8710a" stroke-width="2"/>
+<text x="10" y="562">ow100_every100_uniform</text>
+<circle cx="509.1909272745098" cy="558" r="5" fill="#1f77b4"/><circle cx="379.11304620796074" cy="558" r="5" fill="none" stroke="#e8710a" stroke-width="2"/>
+<text x="10" y="584">ow0.01_every100_hot</text>
+<circle cx="493.28286652194686" cy="580" r="5" fill="#1f77b4"/><circle cx="493.28286652194686" cy="580" r="5" fill="none" stroke="#e8710a" stroke-width="2"/>
+<text x="10" y="606">ow10_uniform_uniform_sel0.001</text>
+<circle cx="470.01845924638815" cy="602" r="5" fill="#1f77b4"/><circle cx="570.7594793744222" cy="602" r="5" fill="none" stroke="#e8710a" stroke-width="2"/>
+<text x="10" y="628">ow10_hotset_hot</text>
+<circle cx="429.3803752189395" cy="624" r="5" fill="#1f77b4"/><circle cx="457.0381055978787" cy="624" r="5" fill="none" stroke="#e8710a" stroke-width="2"/>
+</svg>

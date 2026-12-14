@@ -22,6 +22,7 @@ struct RRScorerInputs {
   float level_read_amp = 0.0f;               // a_read
   bool avoided_term = true;
   float run_cost_bytes = 0.0f;  // c_run
+  float saved_multiplier = 1.0f;  // factor on Obs * E in Saved
   // Replay harness (E6): overrides the policy's choice for this query.
   // -1: no override; 0: do not compact; else compact levels
   // [force_start, force_end] (skipped if the tree has no such interval).

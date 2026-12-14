@@ -730,6 +730,61 @@ An earlier factor of 1.35 is withdrawn: it was a geometric mean over all six
 pilots, most of whose streams were too short for any query to have H operations
 of future, so it partly reflected run length.
 
+### Frozen constants, 8x (2026-12-08, eighth session)
+
+These replace the table above. Use unchanged for E2-E7. Fitted on pilots only,
+release build, 32 MB load, 2,500 queries. Scripts and runs: .vstats/c1_release/
+(not tracked).
+
+| Constant | Value | Fit |
+| --- | --- | --- |
+| F_hat horizon factor | 1.00 | measured/predicted 0.990-1.003 on both ow100 pilots, 3 seeds each |
+| a_write | 5.6 | after-load compaction writes / flush / 2 levels: 5.82 (uniform), 5.44 (hot) |
+| a_read | 6.0 | same for reads: 6.17, 5.83 |
+| c_run | 4600 B | crun_micro.py excess per extra run: 4045 (sel 0.01), 5081 (sel 0.1) |
+
+- Clock restart: without it F_hat is 5-6% low over all full-horizon queries and
+  3.7x low in the first 10K operations; with it, within 1% and within 20%.
+- F_hat is untested on the other pilots: they have no query with 10K operations
+  ahead. In runs that short, F_hat counts queries that will never be issued.
+- a averages unlike levels (writes/flush: L1 7.3, L2 3.6-4.1, L3 0-0.2). L3 mostly
+  receives trivial moves in this phase, so a probably overstates what a merge
+  into L3 avoids. Not tuned.
+- Run counts in the pilot runs only take 1-3 values, so c_run comes from the
+  microbenchmark. Its latency-based version is 2.0 KB.
+
+### Refit after the workload change (ow10, rebuilt phase_shift): unchanged
+
+- a_read 5.99, a_write 5.64 pooled by bytes over the five pilots that flush
+  (per workload: 5.80-6.39 and 5.41-6.18). Kept at 6.0 and 5.6.
+- F_hat measured/predicted: 0.99-1.00 on the four ow100/ow10 pilots; 0.066 on
+  phase_shift (its read phase is followed by the write phase, so the queries
+  never come); ow0.01 has no query with 10K operations ahead.
+- User's decision: keep the factor at 1.00 and report phase_shift's miss as a
+  limit of the model (all five together would give 0.58).
+
+### Saved check result (2026-12-08 night, valid pass)
+
+Six pilot workloads, 37 merges, replays from checkpoints (after the restore fix).
+Measured / Saved (Obs * E, no c_run) = 15.1, bootstrap 95% 5.2-44 (stratified by
+workload): **mismatch, measured larger**. Per workload: ow100 hot 10.7 (3 merges),
+ow100 uniform 3.8 (2), ow10 hot set 12.7, ow10 uniform 29, ow0.01 and phase_shift
+undefined (Saved = 0, measured 40-400 KB per query, sometimes negative).
+
+- The rule's fit (excess per removed sorted run) is **not possible**: the merges
+  removed 0 sorted runs on average (-0.2 to +0.17). Savings of 50-400 KB per
+  later query occur with no run removed and are noisy, so they are not a
+  per-run effect.
+- Part of the gap is o_hat, not c_run: predicted / actually dropped obsolete
+  entries is 0.09-0.30 for the merges, so Saved is 3-10x low for that reason.
+  Measured savings are about 1-2.6x the dropped bytes.
+- Decision (mine; the rules do not cover this): c_run = 0 for the byte
+  objective, reported as unresolved, passed as --rr_c_run 0 in common.POLICIES
+  (cb_reads, cb_full). The E5 ablation is now c_run = 4600. The ow0.01 hot-set
+  case (cb below rho = 1/T) is not explained by c_run: Saved is 0 there.
+- Only 2-3 usable points on each ow100 workload (checkpoint flushes change later
+  decisions); a supplementary pass with more checkpoints was not run.
+
 ### F_hat fit behind the 1.00
 
 Only queries with at least H = 10K operations ahead. One global factor, fitted
@@ -784,11 +839,47 @@ Further decisions by the user:
 
 Choices made in implementing these (not the user's):
 
-- Measured saving per full-coverage query uses the first 10 overlapping queries,
-  before churn erodes the merge.
-- "Match" means the bootstrap 95% interval of measured / (Obs * E) contains 1.
+- (The saving window and match rule first chosen here are replaced by "Saved
+  check and c_run rules" below.)
 - A comparison point must have the longest window (10K) in full, so that both N
   use the same merges.
+
+### Saved check and c_run rules (decided by the user, 2026-12-08, before any run)
+
+Saved check, measured per-query saving against Saved without c_run (Obs * E):
+
+- Use the first 3 coverage-weighted overlapping queries after each merge. Skip
+  points with fewer than 3.
+- Still log the saving of each of the first 10 queries, to show the decay.
+
+Run on the six pilot workloads, after E0 and once the "no compaction" replay
+check passes.
+
+Match rule: bootstrap a 95% interval for log(measured / Saved), stratified by
+workload (resample decision points within each workload). Report per-workload
+ratios too. (This replaces "resample whole workloads".)
+
+| Interval of the ratio | Verdict | c_run |
+| --- | --- | --- |
+| within [0.8, 1.25] | match | 0 |
+| entirely above 1 | mismatch | fit from the excess per removed run |
+| entirely below 1 | mismatch: Saved overestimates; check o_hat against observed obsolete fractions | 0 |
+| otherwise | inconclusive | 0, reported as unresolved |
+
+The ratio and interval are reported in every case.
+
+Ordering: E3 may start right after E0, since fixed-rho runs do not use c_run.
+The E4 and E5 cost-benefit runs wait for the c_run verdict. E7 stays descriptive.
+
+Readings confirmed by the user:
+
+- "3 coverage-weighted queries": later overlapping queries are taken until their
+  coverage adds up to 3, the last one only in part. Points whose total is under 3
+  are skipped, whatever the window.
+- An interval inside [0.8, 1.25] that excludes 1 counts as a match.
+- Below 1 and not a match: c_run = 0.
+
+A workload is a generator spec apart from the seed (not the user's wording).
 
 Query bytes here are the complete count defined below.
 
@@ -842,3 +933,15 @@ old column.
 If the evaluation runs at 4x smaller instead of 8x, ow100 workloads use 5,000
 queries (so they still overwrite at least 1x the load); all others keep 2,500.
 Policies are only compared within a workload.
+
+
+### Saved correction (2026-12-09, frozen before the cb part of E4)
+
+- `Saved = m * Obs * E` with **m = 8.5**, c_run = 0 (flags `--rr_c_run 0 --rr_saved_mult 8.5`
+  in common.POLICIES cb_reads and cb_full). Fit and caveats: RESULTS.md, "Saved correction".
+  The model has no term for the measured savings where no obsolete entries are dropped.
+- New binary: bin-92872a6c75e1d6ad. Fixed-policy cached runs re-keyed from bin-32e199d9671812fb
+  with .vstats/c1_release/migrate2.py (cost-benefit rows not copied). Check: rho = 1/T on
+  ow10_hotset_uniform differs from the old binary by 0.02-0.06% in query reads, less than the
+  old binary's own run-to-run spread (0.3%).
+- All other constants unchanged: F_hat factor 1.00, a_write 5.6, a_read 6.0.
