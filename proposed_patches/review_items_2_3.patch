@@ -1,0 +1,205 @@
+Proposed patch for items 2 and 3 of REVIEW_data_loss.md. NOT APPLIED, NOT COMPILED.
+
+Apply on top of the data-loss fix (made against that fix as it stood uncommitted
+in the main tree), from the repo root:  patch -p1 < proposed_patches/review_items_2_3.patch
+
+Item 2, unchecked statuses: a failed partial-flush read, scan, Finish, Flush,
+Sync or Close sets range_reduce_seen_error_, so nothing is installed and the
+input files stay. Queued flush requests are then dropped, not left for the next
+query.
+
+Item 3, live end_key lost: the end-key write moves to a helper that Seek() calls
+as well as Next(). Next() also no longer writes an entry at or past end_key,
+which would add the same key twice if a caller scanned past it.
+
+Not covered by any test yet. A test for item 3: a range with no live key below
+a live end_key, merged, then read end_key back.
+
+diff -ru a/lib/rocksdb/db/arena_wrapped_db_iter.cc b/lib/rocksdb/db/arena_wrapped_db_iter.cc
+--- a/lib/rocksdb/db/arena_wrapped_db_iter.cc	2026-12-08 18:23:45
++++ b/lib/rocksdb/db/arena_wrapped_db_iter.cc	2026-12-08 18:23:45
+@@ -426,6 +426,11 @@
+   }
+ 
+   if (db_impl_->read_options_.enable_range_query_compaction) {
++    if (!db_iter_->status().ok()) {
++      // The output is incomplete: keep the input files.
++      db_impl_->range_reduce_seen_error_.store(true,
++                                               std::memory_order_relaxed);
++    }
+     db_impl_->rq_done.store(true);
+     db_impl_->WaitForPartialFlushes();
+     db_impl_->TakecareOfLeftoverPart(cfd_);
+diff -ru a/lib/rocksdb/db/db_impl/db_impl_compaction_flush_range.cc b/lib/rocksdb/db/db_impl/db_impl_compaction_flush_range.cc
+--- a/lib/rocksdb/db/db_impl/db_impl_compaction_flush_range.cc	2026-12-08 18:23:45
++++ b/lib/rocksdb/db/db_impl/db_impl_compaction_flush_range.cc	2026-12-08 18:23:45
+@@ -434,6 +434,13 @@
+     FileMetaData* file_meta = flush_req.meta_data;
+     int level = flush_req.level;
+ 
++    if (range_reduce_seen_error_.load(std::memory_order_relaxed)) {
++      for (const auto& iter : flush_req.cfd_to_max_mem_id_to_persist) {
++        iter.first->UnrefAndTryDelete();
++      }
++      continue;
++    }
++
+     if (overlap_type == RQueryFileOverlap::kHeadOverlap &&
+         level == range_query_last_level_ &&
+         !rq_done.load(std::memory_order_relaxed)) {
+@@ -617,6 +624,13 @@
+                                           parsed_key.type);
+         }
+       }
++      // A read error ends the copy loops like end of file does.
++      if (!file_iter->status().ok()) {
++        ROCKS_LOG_ERROR(immutable_db_options_.info_log,
++                        "RangeReduce partial flush failed to read: %s",
++                        file_iter->status().ToString().c_str());
++        range_reduce_seen_error_.store(true, std::memory_order_relaxed);
++      }
+       ROCKS_LOG_INFO(immutable_db_options_.info_log,
+                      "Completed processing for Level %d OldFileNo: #%" PRIu64
+                      " New FileNo: #%" PRIu64 " Overlap Type: %d \n",
+@@ -937,15 +951,28 @@
+           continue;
+         }
+         cfd = rr_output->cfd_;
+-        tmp_memtable->Finish();
++        const Status finish_s = tmp_memtable->Finish();
+         output_entries += tmp_memtable->NumEntries();
+         new_file_meta->fd.file_size = tmp_memtable->FileSize();
+         new_file_meta->tail_size = tmp_memtable->GetTailSize();
+         new_file_meta->user_defined_timestamps_persisted =
+             static_cast<bool>(tmp_memtable->GetTableProperties()
+                                   .user_defined_timestamps_persisted);
+-        fswriteable_file->Flush();
+-        fswriteable_file->Sync(true);
++        IOStatus io_s = fswriteable_file->Flush();
++        if (io_s.ok()) {
++          io_s = fswriteable_file->Sync(true);
++        }
++        if (io_s.ok()) {
++          io_s = fswriteable_file->Close();
++        }
++        if (!finish_s.ok() || !io_s.ok()) {
++          // Finish the other builders; nothing gets installed.
++          ROCKS_LOG_ERROR(immutable_db_options_.info_log,
++                          "RangeReduce output failed: %s / %s",
++                          finish_s.ToString().c_str(),
++                          io_s.ToString().c_str());
++          range_reduce_seen_error_.store(true, std::memory_order_relaxed);
++        }
+         fswriteable_file.reset();
+         add_files_->AddFile(level, *new_file_meta);
+ 
+@@ -1100,6 +1127,13 @@
+     sstable->Add(key, value);
+     new_file_meta->UpdateBoundaries(key, value, parsed_key.sequence,
+                                     parsed_key.type);
++  }
++  if (!file_iter->status().ok()) {
++    ROCKS_LOG_ERROR(immutable_db_options_.info_log,
++                    "RangeReduce partial flush failed to read: %s",
++                    file_iter->status().ToString().c_str());
++    range_reduce_seen_error_.store(true, std::memory_order_relaxed);
++    return;
+   }
+   ROCKS_LOG_INFO(immutable_db_options_.info_log,
+                  "Foreground partial flush completed successfully for Level: "
+diff -ru a/lib/rocksdb/db/db_iter.cc b/lib/rocksdb/db/db_iter.cc
+--- a/lib/rocksdb/db/db_iter.cc	2026-12-08 18:23:45
++++ b/lib/rocksdb/db/db_iter.cc	2026-12-08 18:23:45
+@@ -157,12 +157,43 @@
+   }
+ }
+ 
++// range_end_key is inside the merged range, but the scan stops on it, so it is
++// written when the iterator arrives there, from Seek() or from Next().
++void DBIter::CarryEndKeyToRangeReduceOutput() {
++  if (db_impl_ == nullptr) {
++    return;  // Seek() runs on read-only DBs too
++  }
++  // Only an entry exactly at the end key is written here. Asking for an output
++  // without writing to it can leave an empty file, which fails the install.
++  if (!db_impl_->range_reduce_seen_error_.load(std::memory_order_relaxed) &&
++      read_options_mutable_.enable_range_query_compaction && Valid() &&
++      user_comparator_.CompareWithoutTimestamp(
++          key(), Slice(read_options_mutable_.range_end_key)) == 0 &&
++      key().level_ >= db_impl_->decision_cell_.GetStartLevel() &&
++      key().level_ <= db_impl_->decision_cell_.GetEndLevel()) {
++    std::shared_ptr<RangeReduceOutputs> rroutput;
++    Status s = db_impl_->GetRangeReduceOutputs(
++        db_impl_->range_query_last_level_, cfd_, rroutput);
++    if (s.ok()) {
++      ParsedInternalKey parsed_key;
++      const Status parse_s = ParseInternalKey(iter_.key(), &parsed_key, true);
++      assert(parse_s.ok());
++      (void)parse_s;
++      rroutput->builder_->Add(iter_.key(), value());
++      rroutput->new_file_meta_->UpdateBoundaries(
++          iter_.key(), value(), parsed_key.sequence, parsed_key.type);
++    }
++  }
++}
++
+ void DBIter::Next() {
+   assert(valid_);
+   assert(status_.ok());
+ 
+   if (!db_impl_->range_reduce_seen_error_.load(std::memory_order_relaxed) &&
+       read_options_mutable_.enable_range_query_compaction && Valid() &&
++      user_comparator_.CompareWithoutTimestamp(
++          key(), Slice(read_options_mutable_.range_end_key)) < 0 &&
+       key().level_ >= db_impl_->decision_cell_.GetStartLevel() &&
+       key().level_ <= db_impl_->decision_cell_.GetEndLevel()) {
+     std::shared_ptr<RangeReduceOutputs> rroutput;
+@@ -227,27 +258,7 @@
+     local_stats_.bytes_read_ += (key().size() + value().size());
+   }
+ 
+-  // Only an entry exactly at the end key is written here. Asking for an output
+-  // without writing to it can leave an empty file, which fails the install.
+-  if (!db_impl_->range_reduce_seen_error_.load(std::memory_order_relaxed) &&
+-      read_options_mutable_.enable_range_query_compaction && Valid() &&
+-      user_comparator_.CompareWithoutTimestamp(
+-          key(), Slice(read_options_mutable_.range_end_key)) == 0 &&
+-      key().level_ >= db_impl_->decision_cell_.GetStartLevel() &&
+-      key().level_ <= db_impl_->decision_cell_.GetEndLevel()) {
+-    std::shared_ptr<RangeReduceOutputs> rroutput;
+-    Status s = db_impl_->GetRangeReduceOutputs(
+-        db_impl_->range_query_last_level_, cfd_, rroutput);
+-    if (s.ok()) {
+-      ParsedInternalKey parsed_key;
+-      const Status parse_s = ParseInternalKey(iter_.key(), &parsed_key, true);
+-      assert(parse_s.ok());
+-      (void)parse_s;
+-      rroutput->builder_->Add(iter_.key(), value());
+-      rroutput->new_file_meta_->UpdateBoundaries(
+-          iter_.key(), value(), parsed_key.sequence, parsed_key.type);
+-    }
+-  }
++  CarryEndKeyToRangeReduceOutput();
+ }
+ 
+ bool DBIter::SetBlobValueIfNeeded(const Slice& user_key,
+@@ -1578,6 +1589,8 @@
+   if (!valid_) {
+     return;
+   }
++
++  CarryEndKeyToRangeReduceOutput();
+ 
+   // Updating stats and perf context counters.
+   if (statistics_ != nullptr) {
+diff -ru a/lib/rocksdb/db/db_iter.h b/lib/rocksdb/db/db_iter.h
+--- a/lib/rocksdb/db/db_iter.h	2026-12-08 18:23:45
++++ b/lib/rocksdb/db/db_iter.h	2026-12-08 18:23:45
+@@ -252,6 +252,7 @@
+   bool FindNextUserEntryInternal(bool skipping_saved_key, const Slice* prefix);
+   bool ParseKey(ParsedInternalKey* key);
+   void CarryTombstoneToRangeReduceOutput();
++  void CarryEndKeyToRangeReduceOutput();
+   bool MergeValuesNewToOld();
+ 
+   // If prefix is not null, we need to set the iterator to invalid if no more

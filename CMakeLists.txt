@@ -24,6 +24,11 @@ add_custom_target(tectonic-cli ALL
     COMMENT "Building tectonic in release mode"
 )
 
+# Override to keep a second build from overwriting bin/working_version.
+if(NOT RR_BIN_DIR)
+  set(RR_BIN_DIR ${CMAKE_CURRENT_SOURCE_DIR}/bin)
+endif()
+
 set(SOURCES
     src/aux_time.cc 
     src/buffer.cc
@@ -32,6 +37,7 @@ set(SOURCES
     src/utils.cc
     src/run_workload.cc
     src/working_version.cc
+    src/range_heat_tracker.cc
 )
 
 target_compile_definitions(rocksdb PRIVATE PRINT_TREE)
@@ -45,6 +51,11 @@ target_include_directories(working_version PRIVATE
 
 target_compile_options(working_version PRIVATE -O2)
 
+# Enables the per-query CSV instrumentation in src/run_workload.cc (C3);
+# without it that code (and the ticker-based byte counts it depends on)
+# never compiles in.
+target_compile_definitions(working_version PRIVATE TIMER)
+
 target_link_libraries(working_version PRIVATE
     rocksdb
     Threads::Threads
@@ -52,5 +63,5 @@ target_link_libraries(working_version PRIVATE
 
 add_dependencies(working_version tectonic-cli)
 set_target_properties(working_version PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/bin
+    RUNTIME_OUTPUT_DIRECTORY ${RR_BIN_DIR}
 )

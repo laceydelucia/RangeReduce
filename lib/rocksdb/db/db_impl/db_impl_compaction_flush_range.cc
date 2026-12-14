@@ -329,6 +329,21 @@ void DBImpl::GetRangeReduceTableForLevel(int level, ColumnFamilyData* cfd,
 
   if (file_meta != nullptr) {
     epoch_number = file_meta->epoch_number;
+  } else if (epoch_number == kUnknownEpochNumber) {
+    // No boundary file preceded this one at this level for the current
+    // query (e.g. every overlapping file at this level was fully inside the
+    // range -- kCompleteOverlap -- so there was no old file_meta to inherit
+    // an epoch from), so smallest_epoch_number_for_rr was never seeded and
+    // is still its default 0 == kUnknownEpochNumber. Leaving it there makes
+    // VersionEdit::EncodeTo reject this file (it requires a known epoch
+    // number for every new file), which previously surfaced much later as
+    // an unrelated-looking "Unable to encode VersionEdit" crash in
+    // TakecareOfLeftoverPart. Allocate a fresh one, same as flush/compaction
+    // do for ordinary new output files.
+    epoch_number = cfd->NewEpochNumber();
+    if (level == range_query_last_level_) {
+      smallest_epoch_number_for_rr = epoch_number;
+    }
   }
 
   FileMetaData* meta = new FileMetaData();
@@ -419,6 +434,13 @@ Status DBImpl::BackgroundPartialFlush(bool* made_progress,
     FileMetaData* file_meta = flush_req.meta_data;
     int level = flush_req.level;
 
+    if (range_reduce_seen_error_.load(std::memory_order_relaxed)) {
+      for (const auto& iter : flush_req.cfd_to_max_mem_id_to_persist) {
+        iter.first->UnrefAndTryDelete();
+      }
+      continue;
+    }
+
     if (overlap_type == RQueryFileOverlap::kHeadOverlap &&
         level == range_query_last_level_ &&
         !rq_done.load(std::memory_order_relaxed)) {
@@ -493,7 +515,10 @@ Status DBImpl::BackgroundPartialFlush(bool* made_progress,
                            ExtractUserKey(file_iter->key())) > 0;
              file_iter->Next()) {
           ParsedInternalKey parsed_key;
-          assert(ParseInternalKey(file_iter->key(), &parsed_key, true).ok());
+          const Status parse_s =
+              ParseInternalKey(file_iter->key(), &parsed_key, true);
+          assert(parse_s.ok());
+          (void)parse_s;
           const Slice& key = file_iter->key();
           const Slice& value = file_iter->value();
           tmp_memtable->Add(key, value);
@@ -501,7 +526,10 @@ Status DBImpl::BackgroundPartialFlush(bool* made_progress,
                                           parsed_key.type);
         }
         if (file_iter->Valid()) {
-          file_iter->Seek(read_options_.range_end_key);
+          // Seek() takes an internal key, not a user key.
+          file_iter->Seek(InternalKey(read_options_.range_end_key,
+                                      kMaxSequenceNumber, kValueTypeForSeek)
+                              .Encode());
           while (file_iter->Valid() &&
                  cfd->user_comparator()->CompareWithoutTimestamp(
                      ExtractUserKey(file_iter->key()),
@@ -511,8 +539,10 @@ Status DBImpl::BackgroundPartialFlush(bool* made_progress,
           if (file_iter->Valid()) {
             for (; file_iter->Valid(); file_iter->Next()) {
               ParsedInternalKey parsed_key;
-              assert(
-                  ParseInternalKey(file_iter->key(), &parsed_key, true).ok());
+              const Status parse_s =
+                  ParseInternalKey(file_iter->key(), &parsed_key, true);
+              assert(parse_s.ok());
+              (void)parse_s;
               const Slice& key = file_iter->key();
               const Slice& value = file_iter->value();
               tmp_memtable->Add(key, value);
@@ -527,7 +557,10 @@ Status DBImpl::BackgroundPartialFlush(bool* made_progress,
             "Processing kHeadOverlap overlap for Level %d OldFileNo: %" PRIu64
             " New FileNo: #%" PRIu64 "\n",
             level, file_meta->fd.GetNumber(), new_file_meta->fd.GetNumber());
-        file_iter->Seek(read_options_.range_end_key);
+        // Seek() takes an internal key, not a user key.
+          file_iter->Seek(InternalKey(read_options_.range_end_key,
+                                      kMaxSequenceNumber, kValueTypeForSeek)
+                              .Encode());
         while (file_iter->Valid() &&
                cfd->internal_comparator()
                        .user_comparator()
@@ -555,7 +588,10 @@ Status DBImpl::BackgroundPartialFlush(bool* made_progress,
             new_file_meta = new_rroutput->new_file_meta_;
           }
           ParsedInternalKey parsed_key;
-          assert(ParseInternalKey(file_iter->key(), &parsed_key, true).ok());
+          const Status parse_s =
+              ParseInternalKey(file_iter->key(), &parsed_key, true);
+          assert(parse_s.ok());
+          (void)parse_s;
           const Slice& key = file_iter->key();
           const Slice& value = file_iter->value();
           tmp_memtable->Add(key, value);
@@ -577,13 +613,23 @@ Status DBImpl::BackgroundPartialFlush(bool* made_progress,
                            ExtractUserKey(file_iter->key())) > 0;
              file_iter->Next()) {
           ParsedInternalKey parsed_key;
-          assert(ParseInternalKey(file_iter->key(), &parsed_key, true).ok());
+          const Status parse_s =
+              ParseInternalKey(file_iter->key(), &parsed_key, true);
+          assert(parse_s.ok());
+          (void)parse_s;
           const Slice& key = file_iter->key();
           const Slice& value = file_iter->value();
           tmp_memtable->Add(key, value);
           new_file_meta->UpdateBoundaries(key, value, parsed_key.sequence,
                                           parsed_key.type);
         }
+      }
+      // A read error ends the copy loops like end of file does.
+      if (!file_iter->status().ok()) {
+        ROCKS_LOG_ERROR(immutable_db_options_.info_log,
+                        "RangeReduce partial flush failed to read: %s",
+                        file_iter->status().ToString().c_str());
+        range_reduce_seen_error_.store(true, std::memory_order_relaxed);
       }
       ROCKS_LOG_INFO(immutable_db_options_.info_log,
                      "Completed processing for Level %d OldFileNo: #%" PRIu64
@@ -613,8 +659,11 @@ void DBImpl::BackgroundCallPartialFlush(Env::Priority thread_pri) {
             CaptureCurrentFileNumberInPendingOutputs()));
     FlushReason reason;
 
+    const uint64_t bytes_read_before = IOSTATS(bytes_read);
     Status s = BackgroundPartialFlush(&made_progress, &job_context, &log_buffer,
                                       &reason, thread_pri);
+    range_reduce_partial_flush_bytes_ +=
+        IOSTATS(bytes_read) - bytes_read_before;
 
     // (shubham) below code is similar to BackgroundCallFlush
     if (!s.ok() && !s.IsShutdownInProgress() && !s.IsColumnFamilyDropped() &&
@@ -717,6 +766,21 @@ void DBImpl::TryCleaningUpRangeReduce(ColumnFamilyData* cfd,
                  "Seen error during RangeReduce porcess, cleaning up!");
   only_deletes_->Clear();
 
+  // None of this query's marked files are being deleted now -- but
+  // AddPartialFileFlushRequest already set being_compacted=true on every
+  // one of them (that flag is otherwise only ever cleared by a file
+  // actually being removed from the Version via LogAndApply(only_deletes_),
+  // which this cleanup path by definition skips). Left alone, each file
+  // becomes permanently unpickable by any future compaction
+  // (PickCompaction's `!f->being_compacted` checks), which silently stalls
+  // the whole region once enough queries abort this way. Reset them all.
+  for (const auto& pair : range_reduce_marked_files_) {
+    for (FileMetaData* mf : pair.second) {
+      mf->being_compacted = false;
+    }
+  }
+  range_reduce_marked_files_.clear();
+
   for (const auto& pair : range_reduce_outputs_) {
     auto range_reduce_queue = range_reduce_outputs_[pair.first /* level */];
     while (!range_reduce_queue.empty()) {
@@ -761,10 +825,25 @@ void DBImpl::TryCleaningUpRangeReduce(ColumnFamilyData* cfd,
   return;
 }
 
+// mutex_ guards these counters, and BackgroundCallPartialFlush signals bg_cv_
+// when it finishes. Waiting without the lock let TakecareOfLeftoverPart run
+// beside a flush job, which takes mutex_ and range_reduce_outputs_mutex_ in the
+// opposite order and deadlocks.
+void DBImpl::WaitForPartialFlushes() {
+  InstrumentedMutexLock l(&mutex_);
+  while (bg_partial_flush_scheduled_ > 0 || unscheduled_partial_flushes_ > 0 ||
+         bg_partial_flush_running_ > 0) {
+    bg_cv_.Wait();
+  }
+}
+
 void DBImpl::TakecareOfLeftoverPart(ColumnFamilyData* cfd_) {
   std::lock_guard<std::mutex> lock(range_reduce_outputs_mutex_);
   JobContext job_context(next_job_id_.fetch_add(1), true);
   if (range_reduce_seen_error_.load(std::memory_order_relaxed)) {
+    // Same contract as the guard below: mutex_ held, plus a ref to consume.
+    InstrumentedMutexLock l(&mutex_);
+    cfd_->Ref();
     TryCleaningUpRangeReduce(cfd_, &job_context);
     return;
   }
@@ -772,12 +851,89 @@ void DBImpl::TakecareOfLeftoverPart(ColumnFamilyData* cfd_) {
   {
     InstrumentedMutexLock l(&mutex_);
 
+    // Fail-safe guard: the counting scan (CanPerformRangeQueryCompaction,
+    // range_reduce_counted_files_) and the deletion-marking path
+    // (AddPartialFileFlushRequest, range_reduce_marked_files_, driven by the
+    // merging iterator's own read traversal) are two independent subsystems
+    // with no synchronization guaranteeing they agree on which files a
+    // query touches (see DESIGN_NOTES.md, "overlapping ranges" finding). If
+    // any file the counting scan counted within the chosen interval was
+    // never actually marked for deletion, the consolidated output about to
+    // be built can end up with a key range overlapping that never-deleted
+    // survivor -- discard it instead of installing it. Checked before any
+    // builder in range_reduce_outputs_ is finalized (TryCleaningUpRangeReduce
+    // calls Abandon() on each builder, which asserts it's still open) and
+    // with mutex_ already held (TryCleaningUpRangeReduce's obsolete-file
+    // purge asserts that too).
+    bool guard_mismatch = false;
+    uint64_t mismatched_file = 0;
+    int mismatched_level = -1;
+    for (int level = decision_cell_.start_level_;
+         level <= decision_cell_.end_level_ && !guard_mismatch; ++level) {
+      auto counted_it = range_reduce_counted_files_.find(level);
+      if (counted_it == range_reduce_counted_files_.end()) {
+        continue;
+      }
+      const auto& marked = range_reduce_marked_files_[level];
+      for (uint64_t file_number : counted_it->second) {
+        bool found = false;
+        for (FileMetaData* mf : marked) {
+          if (mf->fd.GetNumber() == file_number) {
+            found = true;
+            break;
+          }
+        }
+        if (!found) {
+          guard_mismatch = true;
+          mismatched_file = file_number;
+          mismatched_level = level;
+          break;
+        }
+      }
+    }
+
+    if (guard_mismatch) {
+      uint64_t discarded_bytes = 0;
+      uint64_t discarded_files = 0;
+      for (const auto& pair : range_reduce_outputs_) {
+        auto queue_copy = pair.second;
+        while (!queue_copy.empty()) {
+          discarded_bytes += queue_copy.front()->builder_->FileSize();
+          ++discarded_files;
+          queue_copy.pop();
+        }
+      }
+
+      ROCKS_LOG_ERROR(
+          immutable_db_options_.info_log,
+          "RangeReduce guard: FileNo. #%" PRIu64 " at Level %d was counted "
+          "as overlapping the query range but was never marked for "
+          "deletion. Discarding this query's output (%" PRIu64
+          " bytes across %" PRIu64 " file(s)) instead of installing it.",
+          mismatched_file, mismatched_level, discarded_bytes, discarded_files);
+      RecordTick(stats_, RANGEREDUCE_GUARD_ABORTS, 1);
+      RecordTick(stats_, RANGEREDUCE_GUARD_DISCARDED_BYTES, discarded_bytes);
+      // TryCleaningUpRangeReduce() always consumes one ref via
+      // UnrefAndTryDelete(); cfd_ here is the caller's own long-lived
+      // ColumnFamilyData* (ArenaWrappedDBIter's cfd_, reused across every
+      // query), not a fresh ref created for this cleanup, so take one
+      // first -- otherwise this net-decrements the real refcount and the
+      // next query's Refresh() can run on a freed ColumnFamilyData. It also
+      // resets being_compacted=false on every file this query marked (see
+      // TryCleaningUpRangeReduce) -- mirroring what a normal finish does
+      // implicitly by actually deleting them.
+      cfd_->Ref();
+      TryCleaningUpRangeReduce(cfd_, &job_context);
+      return;
+    }
+
     Status ss;
     std::unique_ptr<VersionEdit> add_files_ = std::make_unique<VersionEdit>();
     ColumnFamilyData* cfd = nullptr;
     std::stringstream new_files;
     uint64_t bytes_written = 0;
     uint64_t files_flushed = 0;
+    uint64_t output_entries = 0;
     auto sfm = static_cast<SstFileManagerImpl*>(
         initial_db_options_.sst_file_manager.get());
     assert(sfm != nullptr);
@@ -789,18 +945,37 @@ void DBImpl::TakecareOfLeftoverPart(ColumnFamilyData* cfd_) {
         auto rr_output = range_reduce_queue.front();
         range_reduce_queue.pop();
         auto tmp_memtable = rr_output->builder_;
-        cfd = rr_output->cfd_;
         auto new_file_meta = rr_output->new_file_meta_;
         auto fswriteable_file = rr_output->writable_file_writer_;
-        auto file_meta = rr_output->old_file_meta_;
-        tmp_memtable->Finish();
+        if (tmp_memtable->NumEntries() == 0) {
+          // An empty file has no key bounds and cannot be recorded in the
+          // manifest. It is left on disk for the obsolete-file scan.
+          tmp_memtable->Abandon();
+          continue;
+        }
+        cfd = rr_output->cfd_;
+        const Status finish_s = tmp_memtable->Finish();
+        output_entries += tmp_memtable->NumEntries();
         new_file_meta->fd.file_size = tmp_memtable->FileSize();
         new_file_meta->tail_size = tmp_memtable->GetTailSize();
         new_file_meta->user_defined_timestamps_persisted =
             static_cast<bool>(tmp_memtable->GetTableProperties()
                                   .user_defined_timestamps_persisted);
-        fswriteable_file->Flush();
-        fswriteable_file->Sync(true);
+        IOStatus io_s = fswriteable_file->Flush();
+        if (io_s.ok()) {
+          io_s = fswriteable_file->Sync(true);
+        }
+        if (io_s.ok()) {
+          io_s = fswriteable_file->Close();
+        }
+        if (!finish_s.ok() || !io_s.ok()) {
+          // Finish the other builders; nothing gets installed.
+          ROCKS_LOG_ERROR(immutable_db_options_.info_log,
+                          "RangeReduce output failed: %s / %s",
+                          finish_s.ToString().c_str(),
+                          io_s.ToString().c_str());
+          range_reduce_seen_error_.store(true, std::memory_order_relaxed);
+        }
         fswriteable_file.reset();
         add_files_->AddFile(level, *new_file_meta);
 
@@ -821,8 +996,9 @@ void DBImpl::TakecareOfLeftoverPart(ColumnFamilyData* cfd_) {
                 ". Error: %s FileSize: %" PRIu64 "\n",
                 new_file_meta->fd.GetNumber(), add_s.ToString().c_str(),
                 new_file_meta->fd.GetFileSize());
+            // Keep going so every builder gets finished; nothing is
+            // installed.
             range_reduce_seen_error_.store(true, std::memory_order_relaxed);
-            break;
           }
         }
 
@@ -833,37 +1009,58 @@ void DBImpl::TakecareOfLeftoverPart(ColumnFamilyData* cfd_) {
       }
     }
 
+    // Gives up on this query's compaction without touching the tree. Every
+    // builder is already finished or abandoned at this point.
+    auto discard = [&]() {
+      for (const auto& pair : range_reduce_marked_files_) {
+        for (FileMetaData* mf : pair.second) {
+          mf->being_compacted = false;
+        }
+      }
+      range_reduce_marked_files_.clear();
+      range_reduce_outputs_.clear();
+      only_deletes_->Clear();
+      range_reduce_input_entries_ = 0;
+      range_reduce_output_entries_ = 0;
+      job_context.Clean();
+    };
+
     if (range_reduce_seen_error_.load(std::memory_order_relaxed) ||
         cfd == nullptr) {
-      TryCleaningUpRangeReduce(cfd, &job_context);
+      // cfd is null if the query produced no output.
+      discard();
       return;
     }
 
-    ss = versions_->LogAndApply(cfd_, *cfd_->GetLatestMutableCFOptions(),
-                                read_options_, only_deletes_, &mutex_,
-                                directories_.GetDbDir());
-    if (!ss.ok()) {
-      ROCKS_LOG_ERROR(immutable_db_options_.info_log,
-                      "Failed to delete files for RangeReduce: %s",
-                      ss.ToString().c_str());
+    uint64_t input_entries = 0;
+    for (const auto& pair : range_reduce_marked_files_) {
+      for (const FileMetaData* mf : pair.second) {
+        input_entries += mf->num_entries;
+      }
     }
-    ROCKS_LOG_INFO(
-        immutable_db_options_.info_log,
-        "Applied log and cleaned up older files for ColumnFamily: %s",
-        cfd_->GetName().c_str());
+    range_reduce_input_entries_ = input_entries;
+    range_reduce_output_entries_ = output_entries;
 
-    ss = versions_->LogAndApply(cfd, *cfd->GetLatestMutableCFOptions(),
+    // Deletes and adds go in one edit, so that a failure leaves the old files
+    // in place.
+    add_files_->SetColumnFamily(cfd_->GetID());
+    for (const auto& deleted : only_deletes_->GetDeletedFiles()) {
+      add_files_->DeleteFile(deleted.first, deleted.second);
+    }
+    ss = versions_->LogAndApply(cfd_, *cfd_->GetLatestMutableCFOptions(),
                                 read_options_, add_files_.get(), &mutex_,
                                 directories_.GetDbDir());
     if (!ss.ok()) {
       ROCKS_LOG_ERROR(immutable_db_options_.info_log,
-                      "Failed to apply log for new files in RangeReduce: %s",
+                      "Failed to install RangeReduce output: %s",
                       ss.ToString().c_str());
+      RecordTick(stats_, RANGEREDUCE_GUARD_ABORTS, 1);
+      discard();
+      return;
     }
     ROCKS_LOG_INFO(immutable_db_options_.info_log,
                    "Successfully applied log for newly generated files [%s]",
                    new_files.str().c_str());
-    assert(ss.ok());
 
     RecordTick(stats_, RANGEREDUCE_FILE_WRITE_BYTES, bytes_written);
     RecordTick(stats_, RANGEREDUCE_FILE_FLUSH_COUNT, files_flushed);
@@ -924,12 +1121,22 @@ void DBImpl::ForegroundPartialFlush(ColumnFamilyData* cfd,
            read_options_.range_start_key, ExtractUserKey(file_iter->key())) > 0;
        file_iter->Next()) {
     ParsedInternalKey parsed_key;
-    assert(ParseInternalKey(file_iter->key(), &parsed_key, true).ok());
+    const Status parse_s =
+        ParseInternalKey(file_iter->key(), &parsed_key, true);
+    assert(parse_s.ok());
+    (void)parse_s;
     const Slice& key = file_iter->key();
     const Slice& value = file_iter->value();
     sstable->Add(key, value);
     new_file_meta->UpdateBoundaries(key, value, parsed_key.sequence,
                                     parsed_key.type);
+  }
+  if (!file_iter->status().ok()) {
+    ROCKS_LOG_ERROR(immutable_db_options_.info_log,
+                    "RangeReduce partial flush failed to read: %s",
+                    file_iter->status().ToString().c_str());
+    range_reduce_seen_error_.store(true, std::memory_order_relaxed);
+    return;
   }
   ROCKS_LOG_INFO(immutable_db_options_.info_log,
                  "Foreground partial flush completed successfully for Level: "
@@ -970,6 +1177,7 @@ void DBImpl::AddPartialFileFlushRequest(RQueryFileOverlap overlap_type,
   only_deletes_->SetColumnFamily(cfd->GetID());
   uint64_t file_number = file_meta->fd.GetNumber();
   only_deletes_->DeleteFile(level, file_number);
+  range_reduce_marked_files_[level].push_back(file_meta);
 
   ROCKS_LOG_INFO(immutable_db_options_.info_log,
                  "Marked FileNo. #%llu for deletion from Level %d.",

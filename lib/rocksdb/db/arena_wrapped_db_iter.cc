@@ -11,6 +11,7 @@
 
 #include <chrono>
 
+#include "db/range_reduce_cost_benefit.h"
 #include "logging/logging.h"
 #include "memory/arena.h"
 #include "rocksdb/env.h"
@@ -23,6 +24,15 @@
 // #define TIMEBREAK
 
 namespace ROCKSDB_NAMESPACE {
+
+// Bytes read from SST files so far, by all threads.
+static uint64_t SstBytesRead(DBImpl* db_impl) {
+  Statistics* stats = db_impl->immutable_db_options().statistics.get();
+  return stats == nullptr
+             ? 0
+             : stats->getTickerCount(LAST_LEVEL_READ_BYTES) +
+                   stats->getTickerCount(NON_LAST_LEVEL_READ_BYTES);
+}
 
 Status ArenaWrappedDBIter::GetProperty(std::string prop_name,
                                        std::string* prop) {
@@ -70,6 +80,15 @@ long long ArenaWrappedDBIter::GuessTheNumberOfKeysBWStartAndEnd(
 
 bool ArenaWrappedDBIter::CanPerformRangeQueryCompaction(
     uint64_t& entries_count, long long min_entries_shld_be_read_per_lvl) {
+  last_rq_diagnostics_ = RangeQueryDiagnostics{};
+  last_rq_diagnostics_.policy = read_options_.rr_policy;
+  last_rq_diagnostics_.rho = read_options_.lower_threshold;
+  db_impl_->range_reduce_counted_files_.clear();
+  db_impl_->range_reduce_marked_files_.clear();
+  db_impl_->range_reduce_input_entries_ = 0;
+  db_impl_->range_reduce_output_entries_ = 0;
+  db_impl_->range_reduce_partial_flush_bytes_ = 0;
+
   auto storage_info = cfd_->current()->storage_info();
 
   if (storage_info->num_non_empty_levels() <= 2) {
@@ -81,6 +100,9 @@ bool ArenaWrappedDBIter::CanPerformRangeQueryCompaction(
   std::vector<float> decision_matrix_meta_data;
   std::vector<int> succinct_kv_lvls;
 
+  // Cost-benefit inputs (C6), taken from file metadata.
+  std::vector<double> boundary_bytes;
+  double raw_bytes = 0.0, raw_entries = 0.0;
   for (int lvl = 1; lvl < storage_info->num_non_empty_levels(); lvl++) {
     int num_files_are_overlapping = 0;
     auto level_files = storage_info->LevelFilesBrief(lvl);
@@ -94,6 +116,19 @@ bool ArenaWrappedDBIter::CanPerformRangeQueryCompaction(
                                    kValueTypeForSeek);
     InternalKey internal_end_key(Slice(read_options_.range_end_key), seq,
                                  kValueTypeForSeek);
+    boundary_bytes.push_back(0.0);
+    // Called once per overlapping file with its in-range entry estimate. The
+    // rest of a partially overlapping file gets rewritten too.
+    auto account = [&](const FileMetaData* f, long long in_range) {
+      if (f->num_entries == 0) return;
+      if (f->raw_key_size > 0) {
+        raw_bytes += static_cast<double>(f->raw_key_size + f->raw_value_size);
+        raw_entries += static_cast<double>(f->num_entries);
+      }
+      double outside = 1.0 - static_cast<double>(in_range) / f->num_entries;
+      boundary_bytes.back() +=
+          std::min(1.0, std::max(0.0, outside)) * f->fd.GetFileSize();
+    };
     size_t file_index_ = FindFile(cfd_->internal_comparator(), level_files,
                                   internal_start_key.Encode());
 
@@ -112,7 +147,11 @@ bool ArenaWrappedDBIter::CanPerformRangeQueryCompaction(
 
       if (start_key_in_range && end_key_in_range) {
         num_files_are_overlapping++;
-        E_useful_entries_in_level += num_entries;
+        db_impl_->range_reduce_counted_files_[lvl].insert(
+            fd.file_metadata->fd.GetNumber());
+        const long long in_range = num_entries;
+        E_useful_entries_in_level += in_range;
+        account(fd.file_metadata, in_range);
         if (useful_min_key.empty()) {
           useful_min_key = smallest_key;
         }
@@ -121,18 +160,26 @@ bool ArenaWrappedDBIter::CanPerformRangeQueryCompaction(
         if (user_comparator_->Compare(Slice(read_options_.range_end_key),
                                       smallest_key) >= 0) {
           num_files_are_overlapping++;
-          E_useful_entries_in_level += GuessTheNumberOfKeysBWStartAndEnd(
+          db_impl_->range_reduce_counted_files_[lvl].insert(
+              fd.file_metadata->fd.GetNumber());
+          const long long in_range = GuessTheNumberOfKeysBWStartAndEnd(
               "", read_options_.range_end_key, lvl, fd.file_metadata,
               useful_min_key, useful_max_key);
+          E_useful_entries_in_level += in_range;
+          account(fd.file_metadata, in_range);
           break;
         }
       } else if (!start_key_in_range && end_key_in_range) {
         if (user_comparator_->Compare(Slice(read_options_.range_start_key),
                                       largest_key) <= 0) {
           num_files_are_overlapping++;
-          E_useful_entries_in_level += GuessTheNumberOfKeysBWStartAndEnd(
+          db_impl_->range_reduce_counted_files_[lvl].insert(
+              fd.file_metadata->fd.GetNumber());
+          const long long in_range = GuessTheNumberOfKeysBWStartAndEnd(
               read_options_.range_start_key, "", lvl, fd.file_metadata,
               useful_min_key, useful_max_key);
+          E_useful_entries_in_level += in_range;
+          account(fd.file_metadata, in_range);
         }
       } else if (!start_key_in_range && !end_key_in_range) {
         if (user_comparator_->Compare(Slice(read_options_.range_start_key),
@@ -140,9 +187,13 @@ bool ArenaWrappedDBIter::CanPerformRangeQueryCompaction(
             user_comparator_->Compare(Slice(read_options_.range_end_key),
                                       largest_key) < 0) {
           num_files_are_overlapping++;
-          E_useful_entries_in_level += GuessTheNumberOfKeysBWStartAndEnd(
+          db_impl_->range_reduce_counted_files_[lvl].insert(
+              fd.file_metadata->fd.GetNumber());
+          const long long in_range = GuessTheNumberOfKeysBWStartAndEnd(
               read_options_.range_start_key, read_options_.range_end_key, lvl,
               fd.file_metadata, useful_min_key, useful_max_key);
+          E_useful_entries_in_level += in_range;
+          account(fd.file_metadata, in_range);
           break;
         }
       }
@@ -164,6 +215,9 @@ bool ArenaWrappedDBIter::CanPerformRangeQueryCompaction(
     }
   }
 
+  last_rq_diagnostics_.qualifying_entries.assign(
+      decision_matrix_meta_data.begin(), decision_matrix_meta_data.end());
+
   if (num_levels_are_overlapping <= 1) {
     DecisionCell best_decision_cell;
     db_impl_->decision_cell_ = best_decision_cell;
@@ -184,6 +238,7 @@ bool ArenaWrappedDBIter::CanPerformRangeQueryCompaction(
     // and end_level_
     if (succinct_kv_lvls.size() <= 1) {
       db_impl_->decision_cell_ = DecisionCell{};
+      last_rq_diagnostics_.compacted = false;
       return false;
     }
 
@@ -200,6 +255,9 @@ bool ArenaWrappedDBIter::CanPerformRangeQueryCompaction(
           dc.end_level_ = last;
           db_impl_->decision_cell_ = dc;
           db_impl_->range_query_last_level_ = last;
+          last_rq_diagnostics_.compacted = true;
+          last_rq_diagnostics_.chosen_start_level = first;
+          last_rq_diagnostics_.chosen_end_level = last;
           ROCKS_LOG_INFO(db_impl_->immutable_db_options().info_log,
                          "[Verbosity]: SuccinctKV Best decision cell: (%d, %d)",
                          first, last);
@@ -216,14 +274,99 @@ bool ArenaWrappedDBIter::CanPerformRangeQueryCompaction(
       dc.end_level_ = last;
       db_impl_->decision_cell_ = dc;
       db_impl_->range_query_last_level_ = last;
+      last_rq_diagnostics_.compacted = true;
+      last_rq_diagnostics_.chosen_start_level = first;
+      last_rq_diagnostics_.chosen_end_level = last;
       ROCKS_LOG_INFO(db_impl_->immutable_db_options().info_log,
                      "[Verbosity]: SuccinctKV Best decision cell: (%d, %d)",
                      first, last);
       return true;
     }
 
+    last_rq_diagnostics_.compacted = false;
     db_impl_->decision_cell_ = DecisionCell{};
     return false;
+  }
+
+  // Score every interval. Only kCostBenefit acts on the scores; the ratio
+  // policies just log them, so the model can be compared at their decisions.
+  {
+    std::vector<double> q(decision_matrix_meta_data.begin(),
+                          decision_matrix_meta_data.end());
+    boundary_bytes.resize(q.size(), 0.0);
+    const RRScorerInputs& in = read_options_.rr_inputs;
+    range_reduce::ScoreParams p;
+    // Fall back to the configured entry size if no file carries raw sizes.
+    p.entry_bytes = raw_entries > 0 ? raw_bytes / raw_entries
+                                    : read_options_.rr_avg_entry_bytes;
+    double total_entries = 0.0;
+    for (double v : q) total_entries += v;
+    // O[b] if the range has history, else overwrites since the last
+    // compaction over the entries in range.
+    p.obsolete_fraction =
+        in.observed_obsolete >= 0
+            ? in.observed_obsolete
+            : (total_entries > 0
+                   ? std::min(1.0, in.overwrites_since_compaction /
+                                       total_entries)
+                   : 0.0);
+    p.future_queries = in.future_queries;
+    p.lifetime_discount = in.lifetime_discount;
+    p.write_weight = in.write_weight;
+    p.level_write_amp = in.level_write_amp;
+    p.level_read_amp = in.level_read_amp;
+    p.avoided_term = in.avoided_term;
+    p.run_cost_bytes = in.run_cost_bytes;
+    p.min_level_bytes =
+        static_cast<double>(min_entries_shld_be_read_per_lvl) * p.entry_bytes;
+    auto scores = range_reduce::ScoreIntervals(q, boundary_bytes, p);
+
+    last_rq_diagnostics_.obsolete_fraction = p.obsolete_fraction;
+    last_rq_diagnostics_.entry_bytes = p.entry_bytes;
+    last_rq_diagnostics_.candidates.reserve(scores.size());
+    for (const auto& c : scores) {
+      last_rq_diagnostics_.candidates.push_back(
+          {c.start_level, c.end_level, c.obsolete_entries, c.write_bytes,
+           c.saved_bytes, c.avoided_bytes, c.net_benefit});
+    }
+
+    if (in.force_start >= 0) {
+      const bool apply = in.force_start >= 1 && in.force_end > in.force_start &&
+                         in.force_end <= static_cast<int>(q.size());
+      DecisionCell dc;
+      if (apply) {
+        dc.start_level_ = in.force_start;
+        dc.end_level_ = in.force_end;
+        db_impl_->range_query_last_level_ = in.force_end;
+      }
+      db_impl_->decision_cell_ = dc;
+      last_rq_diagnostics_.compacted = apply;
+      last_rq_diagnostics_.chosen_start_level = dc.start_level_;
+      last_rq_diagnostics_.chosen_end_level = dc.end_level_;
+      return apply;
+    }
+
+    if (read_options_.rr_policy == RRPolicy::kCostBenefit) {
+      auto best = range_reduce::BestInterval(scores);
+      if (best.start_level == 0) {
+        db_impl_->decision_cell_ = DecisionCell{};
+        last_rq_diagnostics_.compacted = false;
+        return false;
+      }
+      DecisionCell dc;
+      dc.start_level_ = best.start_level;
+      dc.end_level_ = best.end_level;
+      db_impl_->decision_cell_ = dc;
+      db_impl_->range_query_last_level_ = best.end_level;
+      last_rq_diagnostics_.compacted = true;
+      last_rq_diagnostics_.chosen_start_level = best.start_level;
+      last_rq_diagnostics_.chosen_end_level = best.end_level;
+      ROCKS_LOG_INFO(db_impl_->immutable_db_options().info_log,
+                     "[Verbosity]: Cost-benefit best decision cell: (%d, %d), "
+                     "net=%.1f",
+                     best.start_level, best.end_level, best.net_benefit);
+      return true;
+    }
   }
 
   std::vector<std::vector<DecisionCell>> decision_matrix(
@@ -270,6 +413,9 @@ bool ArenaWrappedDBIter::CanPerformRangeQueryCompaction(
     }
   }
 
+  last_rq_diagnostics_.compacted = best_decision_cell.GetStartLevel() != 0;
+  last_rq_diagnostics_.chosen_start_level = best_decision_cell.GetStartLevel();
+  last_rq_diagnostics_.chosen_end_level = best_decision_cell.GetEndLevel();
   return best_decision_cell.GetStartLevel() != 0;
 }
 
@@ -290,13 +436,22 @@ Status ArenaWrappedDBIter::Reset(uint64_t& total_keys_read, bool& did_run_RR) {
   }
 
   if (db_impl_->read_options_.enable_range_query_compaction) {
-    db_impl_->rq_done.store(true);
-    while (db_impl_->bg_partial_flush_scheduled_ > 0 ||
-           db_impl_->unscheduled_partial_flushes_ > 0 ||
-           db_impl_->bg_partial_flush_running_ > 0) {
-      db_impl_->range_queries_complete_cv_.Wait();
+    if (!db_iter_->status().ok()) {
+      // The output is incomplete: keep the input files.
+      db_impl_->range_reduce_seen_error_.store(true,
+                                               std::memory_order_relaxed);
     }
+    db_impl_->rq_done.store(true);
+    db_impl_->WaitForPartialFlushes();
     db_impl_->TakecareOfLeftoverPart(cfd_);
+    last_rq_diagnostics_.input_entries = db_impl_->range_reduce_input_entries_;
+    last_rq_diagnostics_.output_entries =
+        db_impl_->range_reduce_output_entries_;
+    // Before ResumeBackgroundWork(), so no compaction reads are included.
+    last_rq_diagnostics_.sst_bytes_read =
+        SstBytesRead(db_impl_) - rr_sst_read_start_;
+    last_rq_diagnostics_.partial_flush_bytes_read =
+        db_impl_->range_reduce_partial_flush_bytes_;
   }
 
   db_impl_->range_reduce_seen_error_.store(false, std::memory_order_relaxed);
@@ -408,6 +563,8 @@ Status ArenaWrappedDBIter::Refresh(const std::string& start_key,
                                    uint64_t& entries_count, bool rqdc_enabled,
                                    long long min_entries_shld_be_read_per_lvl) {
   if (!rqdc_enabled) {
+    // Otherwise the previous query's diagnostics would be reported again.
+    last_rq_diagnostics_ = RangeQueryDiagnostics{};
     return Refresh();
   }
 
@@ -418,6 +575,7 @@ Status ArenaWrappedDBIter::Refresh(const std::string& start_key,
   db_impl_->read_options_ = read_options_;
 
   auto pause_status = db_impl_->PauseBackgroundWork();
+  rr_sst_read_start_ = SstBytesRead(db_impl_);
   if (!pause_status.ok() ||
       !CanPerformRangeQueryCompaction(entries_count,
                                       min_entries_shld_be_read_per_lvl)) {
@@ -425,6 +583,17 @@ Status ArenaWrappedDBIter::Refresh(const std::string& start_key,
   } else {
     db_impl_->was_decision_true = true;
     db_impl_->added_last_table = false;
+    Slice start(read_options_.range_start_key);
+    Slice end(read_options_.range_end_key);
+    auto* vstorage = cfd_->current()->storage_info();
+    db_impl_->range_reduce_keep_tombstones_ = false;
+    for (int level = db_impl_->decision_cell_.GetEndLevel() + 1;
+         level < vstorage->num_non_empty_levels(); level++) {
+      if (vstorage->OverlapInLevel(level, &start, &end)) {
+        db_impl_->range_reduce_keep_tombstones_ = true;
+        break;
+      }
+    }
   }
 
   return Refresh();

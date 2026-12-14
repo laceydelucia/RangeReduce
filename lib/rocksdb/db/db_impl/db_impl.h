@@ -529,6 +529,8 @@ class DBImpl : public DB {
   Status GetRangeReduceOutputs(int level, ColumnFamilyData* cfd,
                                std::shared_ptr<RangeReduceOutputs>& rroutput,
                                FileMetaData* file_meta = nullptr);
+  // Blocks until no RangeReduce partial flush is queued or running.
+  void WaitForPartialFlushes();
   void TakecareOfLeftoverPart(ColumnFamilyData* cfd_);
 
   std::unordered_map<int, std::queue<std::shared_ptr<RangeReduceOutputs>>>
@@ -541,6 +543,9 @@ class DBImpl : public DB {
   int bg_partial_flush_scheduled_ = 0;
   int bg_partial_flush_running_ = 0;
   bool added_last_table = false;
+  // True if any level below the chosen interval overlaps the query range, in
+  // which case the merge output must carry point tombstones forward.
+  bool range_reduce_keep_tombstones_ = true;
   bool was_decision_true = false;
   DecisionCell decision_cell_;
   // Conditional variable to coordinate the completion of range queries flush
@@ -552,6 +557,29 @@ class DBImpl : public DB {
   ReadOptions read_options_;
   int range_query_last_level_ = 0;
   std::atomic<bool> range_reduce_seen_error_ = false;
+
+  // Fail-safe guard against the counting scan (CanPerformRangeQueryCompaction)
+  // and the actual deletion-marking path (AddPartialFileFlushRequest, driven
+  // by the merging iterator's own read traversal) disagreeing about which
+  // files a range query touches -- see DESIGN_NOTES.md, "overlapping ranges"
+  // finding. Cleared per-query at the top of CanPerformRangeQueryCompaction;
+  // compared in TakecareOfLeftoverPart before installing any output.
+  std::map<int, std::set<uint64_t>> range_reduce_counted_files_;
+  // Raw FileMetaData* (not just file numbers) because on a guard abort we
+  // must reset being_compacted=false on each -- AddPartialFileFlushRequest
+  // sets it true unconditionally and only this function's own early-exit
+  // (file outside the chosen interval) ever clears it back; the normal
+  // "finish" path clears it implicitly by actually deleting the file via
+  // LogAndApply(only_deletes_), which an abort skips by design, so an abort
+  // must clear it explicitly or these files become permanently unpickable
+  // by any future compaction (PickCompaction's `!f->being_compacted` checks).
+  std::map<int, std::vector<FileMetaData*>> range_reduce_marked_files_;
+  // Entry counts of the last installed query-driven compaction.
+  uint64_t range_reduce_input_entries_ = 0;
+  uint64_t range_reduce_output_entries_ = 0;
+  // File bytes read by this query's partial-flush threads, from their own
+  // iostats, as a cross-check on the global tickers. Written under mutex_.
+  uint64_t range_reduce_partial_flush_bytes_ = 0;
 
   virtual SequenceNumber GetLatestSequenceNumber() const override;
 

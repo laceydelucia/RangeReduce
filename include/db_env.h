@@ -448,6 +448,43 @@ public:
   float upper_threshold = std::numeric_limits<float>::max(); // [ub]
 
   long long min_entries_shld_be_read_per_lvl = 0; // [epl]
+
+  // Level-selection policy: "fixed" (paper's ratio rho, default),
+  // "adaptive_rho" (same ratio test, rho re-set per query from the live
+  // update/query ratio), or "cost_benefit" (score intervals by net benefit).
+  std::string rr_policy = "fixed"; // [rr_policy]
+
+  // Cost-benefit scorer knobs (see lib/rocksdb/db/range_reduce_cost_benefit.h).
+  float rr_write_weight = 1.0f; // w: relative cost of a written vs read byte [rr_w]
+
+  // Calibrated model constants (DESIGN_NOTES.md, fifth session).
+  // E1 setup: T=6, E=128, 4 MB buffer, 256 MB load, selectivity 0.1. Both
+  // depend on scale and shape; recalibrate for other configurations.
+  float rr_level_write_amp = 5.2f; // a_write [rr_a]
+  float rr_level_read_amp = 0.0f;  // a_read [rr_a_read]
+  double rr_horizon_factor = 1.0;  // F_hat horizon / H [rr_horizon_factor]
+  long rr_load_ops = 0; // preload length; metrics count from its end [rr_load_ops]
+  std::string rr_snaps; // ops to checkpoint before, comma separated [rr_snaps]
+  bool rr_prior_only = false;      // E5: ignore O[b] [rr_prior_only]
+  bool rr_avoided_term = true;     // [rr_avoided_term]
+  float rr_run_cost = 1.1e6f;      // c_run, bytes [rr_c_run]
+
+  // Measurement aids, off by default.
+  bool rr_settle = false;  // wait for compactions before each range query
+  long rr_stop_after = -1; // no query-driven compaction after query N
+  long rr_force_at = -1;   // query whose decision rr_force overrides
+  std::string rr_force;    // "none", "paper" (rho = 1/T) or "i,j"
+
+  // Heat/churn tracker knobs (src/range_heat_tracker.h). B buckets over the
+  // key domain, each decaying with half-life H operations.
+  size_t rr_heat_buckets = 1024;    // [rr_buckets]
+  double rr_heat_half_life = 10000; // [rr_half_life]
+
+  // Adaptive-rho band edges on the global decayed update/query ratio: below
+  // rr_adaptive_lo, queries dominate (rho = 1/(2T)); above rr_adaptive_hi,
+  // updates dominate (rho = 2/T); otherwise mixed (rho = 1/T).
+  double rr_adaptive_lo = 0.5; // [rr_adaptive_lo]
+  double rr_adaptive_hi = 2.0; // [rr_adaptive_hi]
 #pragma endregion
 
 #pragma region[FluidLSM]

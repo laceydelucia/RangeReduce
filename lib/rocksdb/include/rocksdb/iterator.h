@@ -21,6 +21,8 @@
 #include <string>
 
 #include "rocksdb/cleanable.h"
+#include "rocksdb/rr_diagnostics.h"
+#include "rocksdb/rr_policy.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/status.h"
 #include "rocksdb/wide_columns.h"
@@ -126,6 +128,23 @@ class Iterator : public Cleanable {
   // If supported, reset the start_key & end_key to empty string
   virtual Status Reset(uint64_t& /*total_keys_read*/, bool& /*did_run_RR*/) {
     return Status::NotSupported("Reset() is not supported");
+  }
+
+  // If supported, set the RangeReduce policy/scorer inputs for the next
+  // Refresh(start_key, end_key, ...) call. The driver computes these (e.g.
+  // from a per-range heat/churn tracker) since it sees every op; the engine
+  // only sees one range query at a time. No-op unless rr_policy != kFixed.
+  virtual void SetRangeReduceParams(RRPolicy /*policy*/,
+                                    float /*lower_threshold*/,
+                                    const RRScorerInputs& /*inputs*/) {}
+
+  // If supported, the decision data (q[], chosen interval, and for
+  // kCostBenefit every scored candidate) from the most recently completed
+  // CanPerformRangeQueryCompaction() call, for per-query CSV logging (C3).
+  // Returned pointer is owned by the iterator and is only valid until the
+  // next Refresh() call; nullptr if not supported.
+  virtual const RangeQueryDiagnostics* GetRangeReduceDiagnostics() const {
+    return nullptr;
   }
 
   // Property "rocksdb.iterator.is-key-pinned":
