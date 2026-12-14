@@ -64,6 +64,6 @@ Run on every build before any measurement (all in `scripts/run/`):
 
 ## Status and limits
 
-- Merged into `master`: cost-benefit selection, admission policies, multi-slot, versions A and B, pause removal, the lock change (off by default). The Fig 11 harness scripts are being merged separately.
+- Merged into `master`: cost-benefit selection, admission policies, multi-slot, versions A and B, pause removal, the lock change (off by default). The Fig 11 harness scripts (`scripts/run/fig11_paper.sh`, `add_epoch_markers.py`, `gen_fig11_paper_spec.py`) are included.
 - Not merged: a small change that avoids a second DB-mutex wait in version B's acquire path (branch `rr-pauseless-wip`); it was never built or measured.
 - Machine: all timed runs were on one macOS laptop with a small aged tree; results are about relative differences between configurations, not absolute throughput.
