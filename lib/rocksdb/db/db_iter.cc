@@ -9,6 +9,7 @@
 
 #include "db/db_iter.h"
 
+#include <algorithm>
 #include <iostream>
 #include <limits>
 #include <string>
@@ -129,32 +130,9 @@ bool DBIter::ParseKey(ParsedInternalKey* ikey) {
   }
 }
 
-// RangeReduce deletes the input files of a merge, tombstones included. Unless
-// nothing below the merged interval can hold an older version, the tombstone has
-// to move to the output or that older version becomes visible again.
-void DBIter::CarryTombstoneToRangeReduceOutput() {
-  if (db_impl_ == nullptr || !read_options_mutable_.enable_range_query_compaction ||
-      db_impl_->range_reduce_seen_error_.load(std::memory_order_relaxed) ||
-      ikey_.level < db_impl_->decision_cell_.GetStartLevel() ||
-      ikey_.level > db_impl_->decision_cell_.GetEndLevel() ||
-      user_comparator_.CompareWithoutTimestamp(
-          ikey_.user_key, Slice(read_options_mutable_.range_start_key)) < 0 ||
-      user_comparator_.CompareWithoutTimestamp(
-          ikey_.user_key, Slice(read_options_mutable_.range_end_key)) > 0) {
-    return;
-  }
-  if (!db_impl_->range_reduce_keep_tombstones_) {
-    return;
-  }
-  std::shared_ptr<RangeReduceOutputs> rroutput;
-  if (db_impl_
-          ->GetRangeReduceOutputs(db_impl_->range_query_last_level_, cfd_,
-                                  rroutput)
-          .ok()) {
-    rroutput->builder_->Add(iter_.key(), Slice());
-    rroutput->new_file_meta_->UpdateBoundaries(iter_.key(), Slice(),
-                                               ikey_.sequence, ikey_.type);
-  }
+// The compaction slot this iterator works for (null when range-query compaction is off).
+static inline DBImpl::RRCtx* RRCtxOf(const ReadOptions& ro) {
+  return ro.enable_range_query_compaction ? static_cast<DBImpl::RRCtx*>(ro.rr_ctx) : nullptr;
 }
 
 // range_end_key is inside the merged range, but the scan stops on it, so it is
@@ -163,18 +141,23 @@ void DBIter::CarryEndKeyToRangeReduceOutput() {
   if (db_impl_ == nullptr) {
     return;  // Seek() runs on read-only DBs too
   }
+  DBImpl::RRCtx* rr = RRCtxOf(read_options_mutable_);
+  if (rr == nullptr) {
+    return;
+  }
   // Only an entry exactly at the end key is written here. Asking for an output
   // without writing to it can leave an empty file, which fails the install.
-  if (!db_impl_->range_reduce_seen_error_.load(std::memory_order_relaxed) &&
-      read_options_mutable_.enable_range_query_compaction && Valid() &&
+  if (!rr->range_reduce_seen_error_.load(std::memory_order_relaxed) &&
+      Valid() &&
       user_comparator_.CompareWithoutTimestamp(
           key(), Slice(read_options_mutable_.range_end_key)) == 0 &&
-      key().level_ >= db_impl_->decision_cell_.GetStartLevel() &&
-      key().level_ <= db_impl_->decision_cell_.GetEndLevel()) {
+      key().level_ >= rr->decision_cell_.GetStartLevel() &&
+      key().level_ <= rr->decision_cell_.GetEndLevel()) {
     std::shared_ptr<RangeReduceOutputs> rroutput;
     Status s = db_impl_->GetRangeReduceOutputs(
-        db_impl_->range_query_last_level_, cfd_, rroutput);
+        rr, rr->range_query_last_level_, cfd_, rroutput);
     if (s.ok()) {
+      // Parse outside assert(): it is compiled out under NDEBUG.
       ParsedInternalKey parsed_key;
       const Status parse_s = ParseInternalKey(iter_.key(), &parsed_key, true);
       assert(parse_s.ok());
@@ -186,24 +169,89 @@ void DBIter::CarryEndKeyToRangeReduceOutput() {
   }
 }
 
+// Same rule as RocksDB's bottommost-level check: a tombstone may be dropped
+// only when no file below the output level can hold the key. Levels >= 1 are
+// sorted and non-overlapping, so one binary search per level.
+bool DBIter::KeyMayExistBelowRangeReduceOutput(const Slice& user_key) const {
+  if (version_ == nullptr) {
+    return true;  // can't tell: keep the tombstone
+  }
+  const VersionStorageInfo* vsi = version_->storage_info();
+  const Comparator* ucmp = user_comparator_.user_comparator();
+  DBImpl::RRCtx* rr = RRCtxOf(read_options_mutable_);
+  if (rr == nullptr) {
+    return true;
+  }
+  for (int l = rr->decision_cell_.GetEndLevel() + 1;
+       l < vsi->num_levels(); l++) {
+    const std::vector<FileMetaData*>& files = vsi->LevelFiles(l);
+    auto it = std::lower_bound(
+        files.begin(), files.end(), user_key,
+        [ucmp](const FileMetaData* f, const Slice& k) {
+          return ucmp->CompareWithoutTimestamp(f->largest.user_key(), k) < 0;
+        });
+    if (it != files.end() &&
+        ucmp->CompareWithoutTimestamp((*it)->smallest.user_key(), user_key) <=
+            0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void DBIter::CarryTombstoneToRangeReduceOutput() {
+  DBImpl::RRCtx* rr = db_impl_ == nullptr ? nullptr : RRCtxOf(read_options_mutable_);
+  if (rr == nullptr || timestamp_size_ > 0 ||
+      rr->range_reduce_seen_error_.load(std::memory_order_relaxed)) {
+    return;
+  }
+  if (ikey_.level < rr->decision_cell_.GetStartLevel() ||
+      ikey_.level > rr->decision_cell_.GetEndLevel()) {
+    return;  // not in an input file: it stays where it is
+  }
+  // The scan covers [range_start_key, range_end_key]; keys outside it in the
+  // input files are copied by the partial flushes, tombstones included.
+  if (user_comparator_.CompareWithoutTimestamp(
+          ikey_.user_key, Slice(read_options_mutable_.range_start_key)) < 0 ||
+      user_comparator_.CompareWithoutTimestamp(
+          ikey_.user_key, Slice(read_options_mutable_.range_end_key)) > 0) {
+    return;
+  }
+  if (!KeyMayExistBelowRangeReduceOutput(ikey_.user_key)) {
+    return;  // nothing older below to hide: drop it, as compaction would
+  }
+  if (!iter_.PrepareValue()) {
+    rr->range_reduce_seen_error_.store(true, std::memory_order_relaxed);
+    return;
+  }
+  std::shared_ptr<RangeReduceOutputs> rroutput;
+  Status s = db_impl_->GetRangeReduceOutputs(rr, rr->range_query_last_level_,
+                                             cfd_, rroutput);
+  if (s.ok()) {
+    rroutput->builder_->Add(iter_.key(), iter_.value());
+    rroutput->new_file_meta_->UpdateBoundaries(iter_.key(), iter_.value(),
+                                               ikey_.sequence, ikey_.type);
+  }
+}
+
 void DBIter::Next() {
   assert(valid_);
   assert(status_.ok());
 
-  if (!db_impl_->range_reduce_seen_error_.load(std::memory_order_relaxed) &&
-      read_options_mutable_.enable_range_query_compaction && Valid() &&
+  DBImpl::RRCtx* rr = RRCtxOf(read_options_mutable_);
+  if (rr != nullptr && !rr->range_reduce_seen_error_.load(std::memory_order_relaxed) &&
+      Valid() &&
       user_comparator_.CompareWithoutTimestamp(
           key(), Slice(read_options_mutable_.range_end_key)) < 0 &&
-      key().level_ >= db_impl_->decision_cell_.GetStartLevel() &&
-      key().level_ <= db_impl_->decision_cell_.GetEndLevel()) {
+      key().level_ >= rr->decision_cell_.GetStartLevel() &&
+      key().level_ <= rr->decision_cell_.GetEndLevel()) {
     std::shared_ptr<RangeReduceOutputs> rroutput;
     Status s = db_impl_->GetRangeReduceOutputs(
-        db_impl_->range_query_last_level_, cfd_, rroutput);
+        rr, rr->range_query_last_level_, cfd_, rroutput);
     if (s.ok()) {
       std::shared_ptr<TableBuilder> tmp_memtable = rroutput->builder_;
       ParsedInternalKey parsed_key;
-      const Status parse_s =
-          ParseInternalKey(iter_.key(), &parsed_key, true);
+      const Status parse_s = ParseInternalKey(iter_.key(), &parsed_key, true);
       assert(parse_s.ok());
       (void)parse_s;
       tmp_memtable->Add(iter_.key(), value());
@@ -432,9 +480,11 @@ bool DBIter::FindNextUserEntryInternal(bool skipping_saved_key,
           case kTypeDeletion:
           case kTypeDeletionWithTimestamp:
           case kTypeSingleDeletion:
+            // Before skipping it: RangeReduce removes the input files, so a
+            // deletion that still hides an older value below must be kept.
+            CarryTombstoneToRangeReduceOutput();
             // Arrange to skip all upcoming entries for this key since
             // they are hidden by this deletion.
-            CarryTombstoneToRangeReduceOutput();
             if (timestamp_lb_) {
               saved_key_.SetInternalKey(ikey_);
               saved_key_.SetLevel(ikey_.level);

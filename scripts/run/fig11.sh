@@ -1,19 +1,20 @@
 #!/bin/bash
 set -e
 
-bash ./scripts/rebuild.sh
-ROOT_DIR=~/LSMQueryDrivenCompaction
+ROOT_DIR="${ROOT_DIR:-$(cd "$(dirname "$0")/../.." && pwd)}"
+cd "$ROOT_DIR"
+[ -n "$REBUILD" ] && bash ./scripts/rebuild.sh
 
-TAG=epoch-based-exp
+TAG=${TAG:-epoch-based-exp}
 ENTRY_SIZE=128
 LAMBDA=0.125
 ENTRIES_PER_PAGE=32
 PAGES_PER_FILE=1024
 SIZE_RATIO=6
 
-INSERTS=8388608
-UPDATES=8388608
-RANGE_QUERIES=9000
+INSERTS=${INSERTS:-8388608}
+UPDATES=${UPDATES:-8388608}
+RANGE_QUERIES=${RANGE_QUERIES:-9000}
 SELECTIVITY=0.1
 
 SHOW_PROGRESS=1
@@ -34,6 +35,7 @@ mkdir -p .vstats
 cd .vstats || exit
 mkdir -p "$EXP_DIR"
 cd "$EXP_DIR" || exit
+bash "$ROOT_DIR/scripts/run/env_info.sh" > env.txt
 
 mkdir -p RocksDB RangeReduce[lb=0] RangeReduce[lb=T^-1] RangeReduce[lb=T^-1ANDre=1]
 
@@ -180,18 +182,10 @@ mv db/LOG LOG
 rm -rf db 
 rm workload.txt
 
-cd ../../..
-
-source .env
-
-# ------------- Slack Notification -------------
-SLACK_WEBHOOK_URL=${SLACK_WEBHOOK_URL}
-HOSTNAME=$(hostname)
-
-MESSAGE="SuccinctKV Experiments Completed on ${HOSTNAME} TAG=${TAG}:"
-PAYLOAD="{
-    \"text\": \"${MESSAGE}\"
-}"
-
-curl -X POST -H 'Content-type: application/json' --data "${PAYLOAD}" ${SLACK_WEBHOOK_URL}
-# ------------- End Slack Notification -------------
+# Optional Slack notification: set SLACK_WEBHOOK_URL (e.g. in .env).
+cd "$ROOT_DIR"
+[ -f .env ] && source .env
+if [ -n "$SLACK_WEBHOOK_URL" ]; then
+    curl -X POST -H 'Content-type: application/json' \
+        --data "{\"text\": \"Experiments done on $(hostname) TAG=${TAG}\"}" "$SLACK_WEBHOOK_URL"
+fi

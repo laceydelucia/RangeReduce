@@ -77,3 +77,6 @@ lib/ycsb*
 
 # .env file
 .env
+logs/
+
+build-gate

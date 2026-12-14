@@ -26,6 +26,8 @@
 #include "test_util/sync_point.h"
 #include "util/rate_limiter_impl.h"
 #include "util/udt_util.h"
+#include "admission_policy.h"
+#include "pressure_sampler.h"
 
 namespace ROCKSDB_NAMESPACE {
 Options SanitizeOptions(const std::string& dbname, const Options& src,
@@ -2204,6 +2206,16 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
 
   if (s.ok()) {
     s = impl->RegisterRecordSeqnoTimeWorker();
+  }
+  if (s.ok() && range_reduce::AdmissionConfig::Global().mode ==
+                    range_reduce::AdmissionMode::kWorkloadAware) {
+    // B8: only workload-aware admission reads pressure; other modes sample
+    // nothing. Its freshness bound is 5 sampling periods unless set.
+    auto& adm = range_reduce::AdmissionConfig::Global();
+    if (adm.max_sample_age_ms <= 0) adm.max_sample_age_ms = 500;
+    impl->rr_sampler_ =
+        std::make_unique<range_reduce::PressureSampler>(impl, 100);
+    impl->rr_sampler_->Start();
   }
   if (!s.ok()) {
     for (auto* h : *handles) {

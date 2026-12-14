@@ -277,6 +277,14 @@ bool CompactionPicker::RangeOverlapWithCompaction(
       }
     }
   }
+  // A RangeReduce compaction's reservation counts like a running compaction that outputs into its levels.
+  for (const RRReservation& r : rr_reservations_) {
+    if (level >= r.start_level && level <= r.end_level &&
+        ucmp->CompareWithoutTimestamp(smallest_user_key, Slice(r.hi)) <= 0 &&
+        ucmp->CompareWithoutTimestamp(largest_user_key, Slice(r.lo)) >= 0) {
+      return true;
+    }
+  }
   // Did not overlap with any running compaction in level `level`
   return false;
 }

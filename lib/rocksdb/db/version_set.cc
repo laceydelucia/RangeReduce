@@ -1373,7 +1373,8 @@ void LevelIterator::Seek(const Slice& target) {
                      "Partial flush request for kCompleteOverlap "
                      "File: %" PRIu64 " JustDelete: %d Level: %d \n",
                      file_meta->fd.GetNumber(), true, level_);
-      db_impl_->AddPartialFileFlushRequest(RQueryFileOverlap::kCompleteOverlap,
+      db_impl_->AddPartialFileFlushRequest(
+              static_cast<DBImpl::RRCtx*>(read_options_.rr_ctx), RQueryFileOverlap::kCompleteOverlap,
                                            file_meta, level_);
     }
     // 2 & 3. head or tail of a file overlap -- (Partial Flush)
@@ -1404,7 +1405,8 @@ void LevelIterator::Seek(const Slice& target) {
                      "Partial flush request for kHeadOverlap "
                      "File: %" PRIu64 " JustDelete: %d Level: %d \n",
                      file_meta->fd.GetNumber(), true, level_);
-      db_impl_->AddPartialFileFlushRequest(RQueryFileOverlap::kHeadOverlap,
+      db_impl_->AddPartialFileFlushRequest(
+              static_cast<DBImpl::RRCtx*>(read_options_.rr_ctx), RQueryFileOverlap::kHeadOverlap,
                                            file_meta, level_);
     } else if (  // 3. starts here
         (icomparator_.user_comparator()->Compare(
@@ -1433,7 +1435,8 @@ void LevelIterator::Seek(const Slice& target) {
                      "Partial flush request for kTailOverlap "
                      "File: %" PRIu64 " JustDelete: %d Level: %d \n",
                      file_meta->fd.GetNumber(), true, level_);
-      db_impl_->AddPartialFileFlushRequest(RQueryFileOverlap::kTailOverlap,
+      db_impl_->AddPartialFileFlushRequest(
+              static_cast<DBImpl::RRCtx*>(read_options_.rr_ctx), RQueryFileOverlap::kTailOverlap,
                                            file_meta, level_);
     }
     // 6. Range fits inside file overlap -- (Partial Partial Flush)
@@ -1451,7 +1454,8 @@ void LevelIterator::Seek(const Slice& target) {
                      "Partial flush request for kContainedRQ "
                      "File: %" PRIu64 " JustDelete: %d Level: %d \n",
                      file_meta->fd.GetNumber(), true, level_);
-      db_impl_->AddPartialFileFlushRequest(RQueryFileOverlap::kContainedRQ,
+      db_impl_->AddPartialFileFlushRequest(
+              static_cast<DBImpl::RRCtx*>(read_options_.rr_ctx), RQueryFileOverlap::kContainedRQ,
                                            file_meta, level_);
     }
   }
@@ -1645,6 +1649,7 @@ bool LevelIterator::SkipEmptyFileForward() {
                          "File: %" PRIu64 " JustDelete: %d Level: %d \n",
                          file_meta->fd.GetNumber(), true, level_);
           db_impl_->AddPartialFileFlushRequest(
+              static_cast<DBImpl::RRCtx*>(read_options_.rr_ctx), 
               RQueryFileOverlap::kCompleteOverlap, file_meta, level_);
         }
         // 2 & 3. head or tail of a file overlap -- (Partial Flush)
@@ -1676,7 +1681,8 @@ bool LevelIterator::SkipEmptyFileForward() {
                          "Partial flush request for kHeadOverlap "
                          "File: %" PRIu64 " JustDelete: %d Level: %d \n",
                          file_meta->fd.GetNumber(), true, level_);
-          db_impl_->AddPartialFileFlushRequest(RQueryFileOverlap::kHeadOverlap,
+          db_impl_->AddPartialFileFlushRequest(
+              static_cast<DBImpl::RRCtx*>(read_options_.rr_ctx), RQueryFileOverlap::kHeadOverlap,
                                                file_meta, level_);
         } else if (  // 3. starts here
             (icomparator_.user_comparator()->Compare(
@@ -1706,7 +1712,8 @@ bool LevelIterator::SkipEmptyFileForward() {
                          "Partial flush request for kTailOverlap "
                          "File: %" PRIu64 " JustDelete: %d Level: %d \n",
                          file_meta->fd.GetNumber(), true, level_);
-          db_impl_->AddPartialFileFlushRequest(RQueryFileOverlap::kTailOverlap,
+          db_impl_->AddPartialFileFlushRequest(
+              static_cast<DBImpl::RRCtx*>(read_options_.rr_ctx), RQueryFileOverlap::kTailOverlap,
                                                file_meta, level_);
         }  // 6. Range fits inside file overlap -- (Partial Partial Flush)
         else if (icomparator_.user_comparator()->Compare(
@@ -1718,12 +1725,17 @@ bool LevelIterator::SkipEmptyFileForward() {
                      flevel_->files[file_index_]
                          .file_metadata->largest.user_key()) < 0) {
           // flevel_->files[file_index_].file_metadata->being_compacted = true;
+          {
+            DBImpl::RRCtx* rrc = static_cast<DBImpl::RRCtx*>(read_options_.rr_ctx);
+            if (rrc != nullptr) rrc->range_query_last_level_ = std::max(level_, rrc->range_query_last_level_);
+          }
           FileMetaData* file_meta = flevel_->files[file_index_].file_metadata;
           ROCKS_LOG_INFO(db_impl_->GetOptions().info_log,
                          "Partial flush request for kContainedRQ "
                          "File: %" PRIu64 " JustDelete: %d Level: %d \n",
                          file_meta->fd.GetNumber(), true, level_);
-          db_impl_->AddPartialFileFlushRequest(RQueryFileOverlap::kContainedRQ,
+          db_impl_->AddPartialFileFlushRequest(
+              static_cast<DBImpl::RRCtx*>(read_options_.rr_ctx), RQueryFileOverlap::kContainedRQ,
                                                file_meta, level_);
         }
       }

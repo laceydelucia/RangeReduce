@@ -9,12 +9,15 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <deque>
 #include <functional>
 #include <limits>
 #include <list>
 #include <map>
+#include <mutex>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -66,6 +69,7 @@
 #include "util/repeatable_thread.h"
 #include "util/stop_watch.h"
 #include "util/thread_local.h"
+#include "pressure_sampler.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -495,10 +499,14 @@ class DBImpl : public DB {
   Status BackgroundPartialFlush(bool* made_progress, JobContext* job_context,
                                 LogBuffer* log_buffer, FlushReason* reason,
                                 Env::Priority thread_pri);
-  void ForegroundPartialFlush(ColumnFamilyData* cfd, FileMetaData* file_meta,
+  struct RRCtx;  // per-compaction state of one RangeReduce slot (defined below)
+  void ForegroundPartialFlush(RRCtx* ctx, ColumnFamilyData* cfd, FileMetaData* file_meta,
                               int level);
-  void TryCleaningUpRangeReduce(ColumnFamilyData* cfd, JobContext *job_context);
+  struct RRCommitState;
+  void TryCleaningUpRangeReduce(ColumnFamilyData* cfd, JobContext *job_context, RRCommitState& st);
   void SchedulePartialFileFlush();
+  void AbandonRRPartialFlushRequests();  // mutex_ held: drop queued partial flushes when background work is stopped
+  void WaitForRRPartialFlushes(RRCtx* ctx);  // until every partial flush requested by ctx has finished
   static void UnschedulePartialFlushCallback(void* arg);
   Status FlushPartialFile(ColumnFamilyData* cfd,
                           const MutableCFOptions& mutable_cf_options,
@@ -511,7 +519,7 @@ class DBImpl : public DB {
                           LogBuffer* log_buffer, Env::Priority thread_pri,
                           std::shared_ptr<MemTable> memtable, int level,
                           FileMetaData* meta_data);
-  void AddPartialFileFlushRequest(RQueryFileOverlap overlap_type,
+  void AddPartialFileFlushRequest(RRCtx* ctx, RQueryFileOverlap overlap_type,
                                   FileMetaData* file_meta = nullptr,
                                   int level = -1);
 
@@ -520,66 +528,209 @@ class DBImpl : public DB {
                                        int level, FileMetaData* file_meta,
                                        ColumnFamilyData* cfd,
                                        Slice& useful_min_key,
-                                       Slice& useful_max_key);
+                                       Slice& useful_max_key,
+                                       const ReadOptions* read_options = nullptr);
 
   std::string GetLevelsState() override;
   std::tuple<unsigned long long, std::string> GetTreeState() override;
-  void GetRangeReduceTableForLevel(int level, ColumnFamilyData* cfd,
+  void GetRangeReduceTableForLevel(RRCtx* ctx, int level, ColumnFamilyData* cfd,
                                    FileMetaData* file_meta);
-  Status GetRangeReduceOutputs(int level, ColumnFamilyData* cfd,
+  Status GetRangeReduceOutputs(RRCtx* ctx, int level, ColumnFamilyData* cfd,
                                std::shared_ptr<RangeReduceOutputs>& rroutput,
                                FileMetaData* file_meta = nullptr);
-  // Blocks until no RangeReduce partial flush is queued or running.
-  void WaitForPartialFlushes();
-  void TakecareOfLeftoverPart(ColumnFamilyData* cfd_);
+  void TakecareOfLeftoverPart(RRCtx* ctx, ColumnFamilyData* cfd_);
 
-  std::unordered_map<int, std::queue<std::shared_ptr<RangeReduceOutputs>>>
-      range_reduce_outputs_;
-  uint64_t smallest_epoch_number_for_rr = 0;
-  VersionEdit* only_deletes_ = new VersionEdit();
-  std::atomic<bool> rq_done{false};
+  // Version B (--rr_early_release): everything one RangeReduce compaction needs to commit, moved out of the shared
+  // members so the next compaction can start while this one commits.
+  struct RRCommitState {
+    std::unordered_map<int, std::queue<std::shared_ptr<RangeReduceOutputs>>> outputs;
+    std::unique_ptr<VersionEdit> only_deletes{new VersionEdit()};
+    std::vector<FileMetaData*> marked;  // input files marked being_compacted; unmarked on discard
+    // Guard: files the counting scan found per level (see CommitRRStateImpl) and the interval it chose.
+    std::map<int, std::set<uint64_t>> counted;
+    int start_level = 0, end_level = -1;
+    ReadOptions read_options;
+    std::atomic<bool> error{false};
+    std::unique_ptr<std::list<uint64_t>::iterator> pending_output;  // keeps this compaction's output file numbers out of obsolete-file scans
+    uint64_t last_write_bytes = 0, last_in_bytes = 0, last_in_entries = 0, last_in_unknown = 0, last_out_entries = 0;
+    double tp_finish_ms = 0, tp_sync_ms = 0, tp_props_ms = 0, tp_manifest_ms = 0, tp_install_ms = 0;
+    // --rr_no_pause: input files reserved at acquire but never requested (unmarked at the end) and the picker reservation id.
+    std::vector<FileMetaData*> premarked_left;
+    uint64_t res_id = 0;
+  };
+  void CommitRRStateImpl(ColumnFamilyData* cfd_, RRCommitState& st);
+  void CommitRRState(ColumnFamilyData* cfd_, RRCommitState& st);  // Impl, then drops the --rr_no_pause reservation  // the commit; touches only st and DB-wide structures
+  // Slot holder, after the partial flushes are done: moves the shared per-compaction state into st and returns its commit ticket.
+  uint64_t DetachRRCommitState(RRCtx* ctx, RRCommitState* st);  // also registers st->read_options' query range as in flight until RRFinishCommitTurn
+  void RRCapturePendingOutputs(RRCtx* ctx);                               // slot holder, at acquire (early release only)
+  void RRDropPendingOutputs(std::unique_ptr<std::list<uint64_t>::iterator>& p);
+  void RRWaitCommitTurn(uint64_t ticket);
+  void RRFinishCommitTurn();
+  std::mutex rr_commit_mu_;
+  std::condition_variable rr_commit_cv_;
+  uint64_t rr_commit_next_ = 0, rr_commit_serving_ = 0;
+  // Key ranges of compactions that have released the slot but not yet committed (ticket -> [start,end]).
+  std::vector<std::pair<uint64_t, std::pair<std::string, std::string>>> rr_inflight_ranges_;
+  bool RRRangeOverlapsInflight(const std::string& s, const std::string& e);
+  // --- diagnostic (env RR_DIAG_FILE): who is active, and one row per query that reaches the RR decision ---
+  struct RRDiagActive { uint64_t id; std::string s, e; };
+  std::mutex rr_diag_mu_;
+  std::vector<RRDiagActive> rr_diag_active_;
+  uint64_t rr_diag_next_id_ = 0;
+  uint64_t RRDiagBegin(const std::string& s, const std::string& e);
+  void RRDiagEnd(uint64_t id);
+  void RRDiagCand(const char* outcome, const std::string& s, const std::string& e, uint64_t l0, uint64_t imm, const std::string& levels = std::string());
+  int RRDiagPaused() { return bg_work_paused_; }  // caller holds mutex_
 
   int unscheduled_partial_flushes_ = 0;
   int bg_partial_flush_scheduled_ = 0;
   int bg_partial_flush_running_ = 0;
-  bool added_last_table = false;
-  // True if any level below the chosen interval overlaps the query range, in
-  // which case the merge output must carry point tombstones forward.
-  bool range_reduce_keep_tombstones_ = true;
-  bool was_decision_true = false;
-  DecisionCell decision_cell_;
   // Conditional variable to coordinate the completion of range queries flush
-  InstrumentedMutex range_queries_complete_mutex_;  // TODO: (Shubham) Why this
-                                                    // lock is even required???
+  InstrumentedMutex range_queries_complete_mutex_;
   InstrumentedCondVar range_queries_complete_cv_;
-  std::mutex range_reduce_outputs_mutex_;
 
-  ReadOptions read_options_;
-  int range_query_last_level_ = 0;
-  std::atomic<bool> range_reduce_seen_error_ = false;
-
-  // Fail-safe guard against the counting scan (CanPerformRangeQueryCompaction)
-  // and the actual deletion-marking path (AddPartialFileFlushRequest, driven
-  // by the merging iterator's own read traversal) disagreeing about which
-  // files a range query touches -- see DESIGN_NOTES.md, "overlapping ranges"
-  // finding. Cleared per-query at the top of CanPerformRangeQueryCompaction;
-  // compared in TakecareOfLeftoverPart before installing any output.
-  std::map<int, std::set<uint64_t>> range_reduce_counted_files_;
-  // Raw FileMetaData* (not just file numbers) because on a guard abort we
-  // must reset being_compacted=false on each -- AddPartialFileFlushRequest
-  // sets it true unconditionally and only this function's own early-exit
-  // (file outside the chosen interval) ever clears it back; the normal
-  // "finish" path clears it implicitly by actually deleting the file via
-  // LogAndApply(only_deletes_), which an abort skips by design, so an abort
-  // must clear it explicitly or these files become permanently unpickable
-  // by any future compaction (PickCompaction's `!f->being_compacted` checks).
-  std::map<int, std::vector<FileMetaData*>> range_reduce_marked_files_;
-  // Entry counts of the last installed query-driven compaction.
-  uint64_t range_reduce_input_entries_ = 0;
-  uint64_t range_reduce_output_entries_ = 0;
-  // File bytes read by this query's partial-flush threads, from their own
-  // iostats, as a cross-check on the global tickers. Written under mutex_.
-  uint64_t range_reduce_partial_flush_bytes_ = 0;
+  // Everything one RangeReduce compaction (one slot) owns, from slot acquire until its commit is done. With --rr_slots N there
+  // are N of these; iterators and partial-flush requests find theirs through ReadOptions::rr_ctx / RangeReduceFlushRequest::ctx.
+  struct RRCtx {
+    int id = 0;
+    std::atomic<bool> busy{false};
+    std::unordered_map<int, std::queue<std::shared_ptr<RangeReduceOutputs>>> range_reduce_outputs_;
+    uint64_t smallest_epoch_number_for_rr = 0;
+    VersionEdit* only_deletes_ = new VersionEdit();
+    std::atomic<bool> rq_done{false};
+    bool added_last_table = false;
+    bool was_decision_true = false;
+    DecisionCell decision_cell_;
+    std::mutex range_reduce_outputs_mutex_;
+    // Options (incl. query range) of this compaction.
+    ReadOptions rr_read_options_;
+    int range_query_last_level_ = 0;
+    std::atomic<bool> range_reduce_seen_error_{false};
+    // Input files marked being_compacted by this query; unmarked if its compaction is discarded.
+    std::vector<FileMetaData*> rr_marked_files_;
+    // Files the counting scan (CanPerformRangeQueryCompaction) found per level; compared with the files actually marked.
+    std::map<int, std::set<uint64_t>> rr_counted_files_;
+    std::unique_ptr<std::list<uint64_t>::iterator> rr_pending_output_;
+    uint64_t rr_diag_cur_id_ = 0;
+    // --rr_no_pause: input files marked at acquire and not yet requested; the compaction picker's reservation id for this key range.
+    std::vector<FileMetaData*> premarked;
+    uint64_t res_id = 0;
+    // File bytes read by this compaction's partial-flush threads (their own iostats), a cross-check on the global tickers.
+    std::atomic<uint64_t> rr_partial_flush_bytes_{0};
+    std::atomic<int> flush_outstanding{0};  // partial-flush requests of this compaction not yet finished
+    std::string ext_lo, ext_hi;             // key extent reserved at acquire (query range + files it may mark)
+    std::chrono::steady_clock::time_point rr_hold_start_;
+    uint64_t rr_last_write_bytes_ = 0;  // bytes installed (E4 trace)
+    // per installed compaction: input files removed from the tree and the entries written out. in - out = obsolete data purged.
+    uint64_t rr_last_in_bytes_ = 0, rr_last_in_entries_ = 0;
+    uint64_t rr_last_in_unknown_ = 0;  // inputs whose num_entries was not loaded
+    uint64_t rr_last_out_entries_ = 0;
+    // split of the commit (ms): output Finish(), Flush+Sync+Close, input properties reads, LogAndApply, install
+    double rr_tp_finish_ms_ = 0, rr_tp_sync_ms_ = 0, rr_tp_props_ms_ = 0, rr_tp_manifest_ms_ = 0, rr_tp_install_ms_ = 0;
+  };
+  // --rr_no_pause. All three take the DB mutex themselves.
+  bool RRUpdateSlotExtent(RRCtx* ctx, const std::string& lo, const std::string& hi);
+  bool RRReserveInputs(RRCtx* ctx, ColumnFamilyData* cfd, const Version* v, int start_level, int end_level,
+                       const std::string& lo, const std::string& hi, const std::string& qs, const std::string& qe);
+  void RRReleaseReservation(ColumnFamilyData* cfd, std::vector<FileMetaData*>& left, uint64_t res_id);
+  uint64_t rr_res_next_ = 0;  // guarded by mutex_
+  Status RRContinueBg();  // ContinueBackgroundWork, unless --rr_no_pause (nothing was paused)
+  static constexpr int kRRMaxSlots = 8;
+  RRCtx rr_ctxs_[kRRMaxSlots];
+  int rr_nslots_ = 1;  // --rr_slots
+  // Pressure sampler for workload-aware admission (null in other modes).
+  std::unique_ptr<range_reduce::PressureSampler> rr_sampler_;
+  bool rr_slot_blocking_ = false;  // true: wait for the slot (serialized mode)
+  std::mutex rr_slot_mutex_;
+  std::condition_variable rr_slot_cv_;
+  // Gate counters (monotonic) and the peak number of concurrent holders.
+  std::atomic<uint64_t> rr_attempts_{0}, rr_busy_rejects_{0}, rr_range_rejects_{0}, rr_reserve_fails_{0}, rr_declines_{0},
+      rr_compactions_{0};
+  std::atomic<int> rr_active_{0}, rr_max_active_{0};
+  // B5: slot hold time (acquire to release) and policy rejects by reason
+  // (index = range_reduce::RejectReason).
+  std::atomic<uint64_t> rr_holds_{0}, rr_hold_ns_total_{0}, rr_hold_ns_max_{0};
+  std::atomic<uint64_t> rr_reject_reason_[16] = {};
+  // Takes a free slot and reserves the key extent [lo, hi] for it, atomically. Returns nullptr when every slot is busy (or, in
+  // serialized mode, never: it waits) and sets *conflict when a free slot existed but the extent overlaps a running compaction.
+  RRCtx* TryAcquireRRSlot(const std::string& lo, const std::string& hi, bool* conflict) {
+    std::lock_guard<std::mutex> l(rr_slot_mutex_);
+    RRCtx* free_ctx = nullptr;
+    for (int i = 0; i < rr_nslots_; i++) {
+      RRCtx& c = rr_ctxs_[i];
+      if (!c.busy.load(std::memory_order_relaxed)) {
+        if (!free_ctx) free_ctx = &c;
+      } else if (!(c.ext_lo > hi || lo > c.ext_hi)) {
+        if (conflict) *conflict = true;
+        return nullptr;
+      }
+    }
+    if (!free_ctx) return nullptr;
+    free_ctx->busy.store(true, std::memory_order_release);
+    free_ctx->ext_lo = lo;
+    free_ctx->ext_hi = hi;
+    free_ctx->id = static_cast<int>(free_ctx - rr_ctxs_);
+    free_ctx->rr_hold_start_ = std::chrono::steady_clock::now();
+    free_ctx->rr_last_write_bytes_ = 0;
+    free_ctx->rr_last_in_bytes_ = free_ctx->rr_last_in_entries_ = free_ctx->rr_last_in_unknown_ = 0;
+    free_ctx->rr_last_out_entries_ = 0;
+    free_ctx->rr_partial_flush_bytes_.store(0, std::memory_order_relaxed);
+    int a = rr_active_.fetch_add(1) + 1;
+    int m = rr_max_active_.load();
+    while (a > m && !rr_max_active_.compare_exchange_weak(m, a)) {
+    }
+    return free_ctx;
+  }
+  RRCtx* AcquireRRSlot(const std::string& lo, const std::string& hi, bool* range_conflict = nullptr) {
+    rr_attempts_++;
+    bool conflict = false;
+    if (!rr_slot_blocking_) {
+      RRCtx* c = TryAcquireRRSlot(lo, hi, &conflict);
+      if (!c) {
+        if (conflict) rr_range_rejects_++; else rr_busy_rejects_++;
+      }
+      if (range_conflict) *range_conflict = conflict;
+      return c;
+    }
+    std::unique_lock<std::mutex> l(rr_slot_mutex_);
+    RRCtx* c = nullptr;
+    rr_slot_cv_.wait(l, [&] {
+      l.unlock();
+      c = TryAcquireRRSlot(lo, hi, nullptr);
+      l.lock();
+      return c != nullptr;
+    });
+    return c;
+  }
+  void ReleaseRRSlot(RRCtx* c) {
+    const uint64_t held = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - c->rr_hold_start_)
+            .count());
+    rr_holds_++;
+    rr_hold_ns_total_ += held;
+    uint64_t mx = rr_hold_ns_max_.load();
+    while (held > mx && !rr_hold_ns_max_.compare_exchange_weak(mx, held)) {
+    }
+    rr_active_--;
+    {
+      std::lock_guard<std::mutex> l(rr_slot_mutex_);
+      c->busy.store(false, std::memory_order_release);
+      c->ext_lo.clear();
+      c->ext_hi.clear();
+    }
+    rr_slot_cv_.notify_all();
+  }
+  bool RRAllSlotsBusy() const {
+    for (int i = 0; i < rr_nslots_; i++)
+      if (!rr_ctxs_[i].busy.load(std::memory_order_relaxed)) return false;
+    return true;
+  }
+  int RRSlotsBusy() const {
+    int n = 0;
+    for (int i = 0; i < rr_nslots_; i++) n += rr_ctxs_[i].busy.load(std::memory_order_relaxed) ? 1 : 0;
+    return n;
+  }
 
   virtual SequenceNumber GetLatestSequenceNumber() const override;
 
@@ -2246,6 +2397,7 @@ class DBImpl : public DB {
     RQueryFileOverlap overlap_type;
     FileMetaData* meta_data = nullptr;
     int level = -1;
+    RRCtx* ctx = nullptr;  // the compaction that asked for this partial flush
   };
 
   void GenerateFlushRequest(const autovector<ColumnFamilyData*>& cfds,

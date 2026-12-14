@@ -549,6 +549,7 @@ Status DBImpl::MaybeReleaseTimestampedSnapshotsAndCheck() {
 }
 
 Status DBImpl::CloseHelper() {
+  if (rr_sampler_) rr_sampler_->Stop();  // its thread reads this DB
   // Guarantee that there is no background error recovery in progress before
   // continuing with the shutdown
   mutex_.Lock();
@@ -736,6 +737,7 @@ Status DBImpl::CloseHelper() {
 Status DBImpl::CloseImpl() { return CloseHelper(); }
 
 DBImpl::~DBImpl() {
+  ArenaWrappedDBIter::WaitAllTails();  // version A workers hold raw pointers to this DB until they release the RR slot
   // TODO: remove this.
   init_logger_creation_s_.PermitUncheckedError();
 
@@ -3447,7 +3449,6 @@ ArenaWrappedDBIter* DBImpl::NewIteratorImpl(const ReadOptions& read_options,
                                             ReadCallback* read_callback,
                                             bool expose_blob_index,
                                             bool allow_refresh) {
-  read_options_ = read_options;
   SuperVersion* sv = cfd->GetReferencedSuperVersion(this);
 
   TEST_SYNC_POINT("DBImpl::NewIterator:1");
