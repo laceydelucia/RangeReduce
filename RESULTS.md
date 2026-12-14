@@ -1331,3 +1331,6 @@ Released by writing logs/z/failed (marker text says it is not the real merge res
 
 ## 2026-12-14 09:10 — merge-fix agent stopped so chain37/38 run undisturbed (Lacey: focus on chain37-38)
 The agent working on the merged-tree delete-test failure was stopped; its builds/tests killed; uncommitted partial edits remain in the rr-merge worktree (not reviewed, not tested, do not trust). The merge fix resumes after chain38 finishes. PR #1 remains unmerged, nothing pushed.
+
+## 2026-12-14 09:11 — chain37 and chain38 stopped (Lacey's decision); merge fix resumes
+Reason: neither changes the main conclusions (lock change already not supported by the writer-stall test; code fix for B's 25 ms wait predicted modest, B not the headline), and the merged-tree delete-test failure blocks the mergeable deliverable. chain37 had passed its stress gates only; no timed runs were done; no results from either chain. Marker logs/z/failed removed. Not run: B + pause removal ± lock change, B wait code fix. Can be run later if time allows (chain37 first).
